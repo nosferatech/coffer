@@ -17,13 +17,18 @@ jobs:
   # What runs is decided by the two scripts in ci/, not here, so that a change to the checks is an ordinary change
   # to the repository and this file rarely needs editing.
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
-        # The oldest and the newest Python the service supports.
-        python: ["3.9", "3.14"]
+        # The oldest and the newest Python the service supports. Python 3.9 is not built for the newest runner
+        # image (Ubuntu 26.04), so it runs on the last image that has it.
+        include:
+          - python: "3.9"
+            os: ubuntu-24.04
+          - python: "3.14"
+            os: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

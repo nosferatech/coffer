@@ -8,8 +8,111 @@ Coffer is a small versioned JSON document store: an HTTP service in front of Pos
 
 It is meant for small datasets that several people and programs edit, and that must have exactly one home.
 
-**Status: being built.** The design is in [`docs/design.md`](docs/design.md); its section 12 says what works today. How to run,
-test and deploy the service will be described here as the parts land.
+**Status: being built.** The design is in [`docs/design.md`](docs/design.md); its section 12 says what works today.
+Step 1 is built: the service starts, checks tokens and answers `GET /v1/health` and `GET /v1/whoami`. Documents,
+collections, minting over the API, backup and the `coffer` command line tool come in the next steps.
+
+## What it needs
+
+- Python 3.9 or later, with the two packages in `requirements.txt` (`psycopg` and `psycopg-pool`, pinned with hashes).
+- A Postgres database, and two roles in it:
+  - an **owner**, who owns the database and runs the migrations;
+  - the **service login**, which the service connects as. It gets exactly the rights of `db/grants.sql` (design.md
+    §7): it can add rows and change two columns, and never delete or rewrite anything. Do not make it a superuser,
+    the owner, or a member of a role with wider rights on the tables; the grants script refuses all three.
+
+Neither connection string holds a password: give each login a password in Postgres and put it in that login's
+password file (`~/.pgpass`, or `passfile=` in the connection string), or use a local `peer` login.
+
+## Preparing the database
+
+As a Postgres superuser, once:
+
+```sql
+create role coffer_owner login;
+create role coffer login;          -- the service login
+create database coffer owner coffer_owner;
+```
+
+Then, as the owner, apply the migrations and the grants (again after every upgrade; it applies only what is new):
+
+```sh
+python3 migrate.py "host=localhost dbname=coffer user=coffer_owner" --grant coffer
+```
+
+`migrate.py` needs only the standard library and `psql` (from `$PSQL` or the `PATH`). Each migration runs in one
+transaction, an applied migration that has changed since is refused, and the grants leave the login with exactly
+the rights of `db/grants.sql`, taking back anything else it held on the three tables.
+
+## Settings
+
+The service reads one JSON file. An unknown key, a key given twice or a value out of range stops the start, and so
+does a connection string with a password in it.
+
+```json
+{
+  "database": "host=localhost dbname=coffer user=coffer",
+  "listen_address": "127.0.0.1",
+  "listen_port": 8080,
+  "serves_admin": true
+}
+```
+
+| Key | Required | Default | Meaning |
+| --- | --- | --- | --- |
+| `database` | yes | | libpq connection string of the service login, without a password |
+| `listen_address` | yes | | address to listen on |
+| `listen_port` | yes | | port to listen on (0 picks a free one, which the start-up log line names) |
+| `serves_admin` | yes | | `true` on the admin instance, `false` on a public one, which answers any token with the `admin` scope with 403 `admin_not_served` (design.md §8). No default, so a public instance never serves admin by omission |
+| `max_document_bytes` | no | 262144 (256 KiB) | largest document (design.md §5; enforced from step 2) |
+| `max_restore_bytes` | no | 16777216 (16 MiB) | largest restore file (§5; from step 2) |
+| `writes_per_minute` | no | 30 | writes a non-admin token may make per minute (§5; from step 2) |
+| `max_database_bytes` | no | 1073741824 (1 GiB) | database size above which calls that add a row get 507 (§5; from step 2) |
+| `pool_size` | no | 8 | database connections the service keeps open at most |
+| `max_connections` | no | 32 | requests served at once; one more gets 503 `busy` at once |
+
+## Running
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install --require-hashes --only-binary=:all: -r requirements.txt
+.venv/bin/python -m coffer_service settings.json
+```
+
+It starts even when the database is down (`GET /v1/health` then answers 503) and logs to standard error, one line
+per request: method, route, status, the token's id and label, the reason a token was refused, and the duration. It
+never logs a token, a request body or the connection string. SIGTERM or Ctrl-C stops it: it stops accepting, lets
+the requests it has accepted finish (up to 30 seconds) and exits 0.
+
+Every answer is JSON with `Cache-Control: no-store`, errors are `{"error": "<code>", "message": "<text>"}`, and there
+are no CORS headers (design.md §5). In front of a public instance put a reverse proxy that ends TLS (design.md §8).
+
+## The first admin token
+
+On the server, with the service's own settings file:
+
+```sh
+.venv/bin/python -m coffer_service.admin_token settings.json --label "Operator"
+```
+
+It connects as the service login (which may add rows to `tokens`), so it needs nothing the service does not. It
+prints the token's secret once, alone on standard output, and the token's id on standard error. Only the secret's
+SHA-256 hash is stored, so a secret that is lost cannot be shown again: run the command again for a new admin token.
+Every token after the first is meant to be minted over the API (step 3 of design.md §12).
+
+## Tests
+
+```sh
+bash ci/setup.sh     # installs requirements.txt into the current Python, and Postgres on Linux if it is missing
+bash ci/check.sh     # the whole check; ends with "check: OK" or "check: FAILED"
+```
+
+Run them inside a virtualenv (`python` must be the one with the packages). The tests start their own throwaway
+Postgres cluster in a temporary folder and remove it at the end. They need the server binaries (`initdb`, `pg_ctl`,
+`postgres`, `psql`) from one install: set `PG_BIN` to their folder, or have Homebrew's `postgresql@18` or
+`/usr/lib/postgresql/<version>/bin`. Each test gets its own database; the service under test runs on a free port and
+connects as a login that holds exactly the rights of `db/grants.sql`, and tests make their tokens with the same code
+as the admin token command. Without the binaries or the packages the tests fail rather than skip.
 
 ## Licence
 

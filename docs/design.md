@@ -250,8 +250,8 @@ Coffer is often used from a static web page that is served next to it. What foll
 
 Each step is one pull request. This list is kept true as steps land.
 
-1. **Skeleton and tokens** (not built): settings, the server, the database tables with their grants, the migration runner, the test harness with its throwaway database, `GET /v1/health`, the first admin token command, token checking, `GET /v1/whoami`, and the scope rules of section 3.
+1. **Skeleton and tokens** (built): settings, the server, the database tables with their grants, the migration runner, the test harness with its throwaway database, `GET /v1/health`, the first admin token command, token checking (with the minter rule), `GET /v1/whoami`, and the scope rules of section 3. Also the setting that says whether an instance serves admin, with its refusal of admin tokens (403 `admin_not_served`, section 8), brought forward from step 3 so that the token check is whole in one place. The limits of section 5 are settings already; they are enforced from step 2.
 2. **Collections and documents** (not built): creating, dropping and undropping collections; get, put, delete, listing and history of documents; etags and the version check with its race; the fixed order of checks, the error codes and the limits of section 5.
-3. **Minting and instances** (not built): minting, listing and revoking tokens with the `mint` rules and the minter rule; the public and the admin instance.
+3. **Minting and instances** (not built): minting, listing and revoking tokens with the `mint` rules and the minter rule; the public and the admin instance (the setting and the refusal of admin tokens are built in step 1).
 4. **Backup, restore and the tool** (not built): backup with and without history, restore without history, and the `coffer` command line tool with `restore-version` and the directory form.
 5. **Loading a backup with history** (not built, and not scheduled: section 6 has its rules).

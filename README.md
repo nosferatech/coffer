@@ -18,8 +18,9 @@ collections, minting over the API, backup and the `coffer` command line tool com
 - A Postgres database, and two roles in it:
   - an **owner**, who owns the database and runs the migrations;
   - the **service login**, which the service connects as. It gets exactly the rights of `db/grants.sql` (design.md
-    §7): it can add rows and change two columns, and never delete or rewrite anything. Do not make it a superuser,
-    the owner, or a member of a role with wider rights on the tables; the grants script refuses all three.
+    §7): it can add rows and change two columns, and never delete or rewrite anything. Give it nothing else: the
+    grants script refuses a superuser, a role that can create roles, a member of any other role (a member can
+    `SET ROLE` to it), and the owner of the database, of the schema or of a table.
 
 Neither connection string holds a password: give each login a password in Postgres and put it in that login's
 password file (`~/.pgpass`, or `passfile=` in the connection string), or use a local `peer` login.
@@ -41,8 +42,9 @@ python3 migrate.py "host=localhost dbname=coffer user=coffer_owner" --grant coff
 ```
 
 `migrate.py` needs only the standard library and `psql` (from `$PSQL` or the `PATH`). Each migration runs in one
-transaction, an applied migration that has changed since is refused, and the grants leave the login with exactly
-the rights of `db/grants.sql`, taking back anything else it held on the three tables.
+transaction together with the row that records it, an applied migration that has changed since is refused, and the
+grants leave the login with exactly the rights of `db/grants.sql`, taking back anything else it held on the three
+tables and refusing a login that could reach more.
 
 ## Settings
 
@@ -79,13 +81,23 @@ python3 -m venv .venv
 .venv/bin/python -m coffer_service settings.json
 ```
 
-It starts even when the database is down (`GET /v1/health` then answers 503) and logs to standard error, one line
-per request: method, route, status, the token's id and label, the reason a token was refused, and the duration. It
-never logs a token, a request body or the connection string. SIGTERM or Ctrl-C stops it: it stops accepting, lets
-the requests it has accepted finish (up to 30 seconds) and exits 0.
+It starts even when the database is down (`GET /v1/health` then answers 503 `unavailable`) and logs to standard
+error, one line per request: method, route, status, the token's id and label, the reason a token was refused, and
+the duration. It never logs a token, a request body or the connection string. SIGTERM or Ctrl-C stops it: it stops
+accepting, lets the requests it has accepted finish (up to 30 seconds) and exits 0.
 
 Every answer is JSON with `Cache-Control: no-store`, errors are `{"error": "<code>", "message": "<text>"}`, and there
-are no CORS headers (design.md §5). In front of a public instance put a reverse proxy that ends TLS (design.md §8).
+are no CORS headers (design.md §5). A request must arrive whole within 30 seconds, however slowly its bytes come,
+or it gets 408 `request_timeout`; that keeps a slow client from holding one of the `max_connections` slots.
+
+In front of a public instance put a reverse proxy (design.md §8) that:
+
+- ends TLS;
+- limits how long a request's headers and body may take to arrive;
+- caps the request body: a little above `max_document_bytes` on the document calls, and `max_restore_bytes` on the
+  restore call.
+
+Back the database up as well.
 
 ## The first admin token
 

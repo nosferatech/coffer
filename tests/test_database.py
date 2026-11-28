@@ -113,6 +113,23 @@ class MigrateTest(EmptyDatabase):
         self.assertEqual(self.as_owner("select to_regclass('half') is null"), [(True,)])
         self.assertEqual(self.as_owner("select name from schema_migrations"), [("0001_tables.sql",)])
 
+    def test_a_second_runner_that_read_the_bookkeeping_too_early_applies_nothing(self):
+        # The promise of migrate.py: two runners at once cannot both apply a file. The race is scripted: the
+        # second runner read schema_migrations before the first recorded 0002, so it applies 0002 again.
+        d = self.copy_migrations()
+        with open(os.path.join(d, "0002_seed.sql"), "w") as f:
+            f.write("create table if not exists seeds (n int);\ninsert into seeds values (1);\n")
+        migrate.migrate(self.owner_dsn, d)
+        stale = {"0001_tables.sql": migrate.applied(self.owner_dsn)["0001_tables.sql"]}
+        real = migrate.applied
+        migrate.applied = lambda conninfo: stale
+        try:
+            with self.assertRaisesRegex(SqlError, "schema_migrations_pkey"):
+                migrate.migrate(self.owner_dsn, d)
+        finally:
+            migrate.applied = real
+        self.assertEqual(self.as_owner("select count(*) from seeds"), [(1,)])
+
     def test_a_connection_string_with_a_password_is_refused_before_connecting(self):
         # §8: no password in the connection string. The refusal is told apart from a failed connection by its
         # message, and the password is not repeated.

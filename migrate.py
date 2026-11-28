@@ -11,7 +11,8 @@ PATH).
 What it promises:
 - The files in db/migrations/ are named NNNN_name.sql and applied in name order, each one in a single transaction
   together with the row in `schema_migrations` that records it, so a file that fails leaves nothing behind.
-- Two runners at once take turns (an advisory lock); the second finds the work done or fails without effect.
+- Two runners at once cannot both apply a file: the second fails when it records the file (the name is the
+  primary key of `schema_migrations`), and its transaction leaves nothing behind.
 - A file that was applied and has changed since is refused (its SHA-256 is recorded): add a new migration instead.
   So is an applied file that has gone missing, and a new file numbered below one already applied.
 """
@@ -24,13 +25,12 @@ import sys
 from typing import Dict, List, Optional
 
 from coffer_service.connstr import PasswordInConnectionString
-from coffer_service.psql import SqlError, literal, run as psql
+from coffer_service.psql import SqlError, run as psql
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 MIGRATIONS = os.path.join(HERE, "db", "migrations")
 GRANTS = os.path.join(HERE, "db", "grants.sql")
 NAME = re.compile(r"^[0-9]{4}_[a-z0-9_]+\.sql$")
-LOCK = 0x636f66666572  # any fixed number; the same in every runner ("coffer" in hex)
 
 BOOKKEEPING = """
 create table if not exists schema_migrations (
@@ -82,11 +82,10 @@ def migrate(conninfo: str, directory: Optional[str] = None) -> List[str]:
             continue
         if name < newest:
             raise MigrationError(f"{name} is new but numbered below {newest}, which is applied; renumber it")
-        psql(conninfo, "begin;\n"
-                       f"select pg_advisory_xact_lock({LOCK});\n"
-                       + raw.decode("utf-8") + "\n;\n"
-                       f"insert into schema_migrations (name, sha256) values ({literal(name)}, {literal(digest)});\n"
-                       "commit;\n")
+        script = ("begin;\n" + raw.decode("utf-8") + "\n;\n"
+                  "insert into schema_migrations (name, sha256) values (:'coffer_name', :'coffer_sha256');\n"
+                  "commit;\n")
+        psql(conninfo, script, {"coffer_name": name, "coffer_sha256": digest})
         result.append(name)
     return result
 

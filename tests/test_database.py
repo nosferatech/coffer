@@ -1,4 +1,6 @@
 """The tables, the migration runner and the grants (design.md §7)."""
+import contextlib
+import io
 import os
 import shutil
 import tempfile
@@ -112,9 +114,17 @@ class MigrateTest(EmptyDatabase):
         self.assertEqual(self.as_owner("select name from schema_migrations"), [("0001_tables.sql",)])
 
     def test_a_connection_string_with_a_password_is_refused_before_connecting(self):
-        # §8: no password in the connection string. The port is closed, so only the refusal can answer.
-        self.assertEqual(migrate.main(["migrate.py", "host=127.0.0.1 port=1 password=not-a-secret"]), 1)
-        self.assertEqual(migrate.main(["migrate.py", self.owner_dsn]), 0)
+        # §8: no password in the connection string. The refusal is told apart from a failed connection by its
+        # message, and the password is not repeated.
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(migrate.main(["migrate.py", self.owner_dsn + " password=not-a-secret"]), 1)
+        self.assertIn("holds a password", err.getvalue())
+        self.assertNotIn("not-a-secret", err.getvalue())
+        self.assertEqual(self.as_owner("select to_regclass('tokens') is null"), [(True,)])
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(migrate.main(["migrate.py", self.owner_dsn]), 0)
+        self.assertEqual(self.as_owner("select to_regclass('tokens') is null"), [(False,)])
 
 
 class TableBackstopTest(DbTestCase):

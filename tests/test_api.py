@@ -1,8 +1,8 @@
 """The HTTP service of step 1 (design.md §12): health, whoami, the token check, and the rules every answer follows.
 Each test runs the real server on a free port against its own database, connected as the service's login."""
-import http.client
 import socket
 import unittest
+from datetime import datetime
 
 from harness import DAY, SERVICE, ServiceTestCase  # noqa: F401
 
@@ -115,13 +115,12 @@ class WhoamiTest(ServiceTestCase):
                                 "scopes": ["write:games/sheets", "mint:games/sheets"], "expires": None})
 
     def test_whoami_gives_the_expiry_in_utc(self):
-        token_id, secret = self.make_token(["read:games"], expires_in=DAY)
-        (stored,) = self.as_owner("select to_char(expires_at at time zone 'UTC', "
-                                  "'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') from tokens")[0]
+        # §5's examples write times in UTC with a Z.
+        _, secret = self.make_token(["read:games"], expires_in=DAY)
+        ((stored,),) = self.as_owner("select expires_at from tokens")
         expires = self.call("GET", "/v1/whoami", token=secret)[2]["expires"]
         self.assertTrue(expires.endswith("Z"), expires)
-        self.assertEqual(expires.replace("Z", "").ljust(26, "0").rstrip("0").rstrip("."),
-                         stored.replace("Z", "").rstrip("0").rstrip("."))
+        self.assertEqual(datetime.fromisoformat(expires[:-1] + "+00:00"), stored)
 
     def test_whoami_reports_the_effective_expiry_capped_by_the_minter(self):
         # §3: "A minted token's expiry cannot be later than its minter's ... whoami ... report[s] this effective

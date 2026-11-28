@@ -83,9 +83,9 @@ class App:
             return handler(req, token), trace
         except ApiError as e:
             return Response(e.status, e.body(), e.headers), trace
-        except (psycopg_pool.PoolTimeout, psycopg.OperationalError):
-            # No connection in time means the database is down or every connection is in use; the client's answer
-            # is the same either way, and the same as health's.
+        except psycopg.OperationalError:
+            # This includes the pool's timeout (a PoolTimeout is an OperationalError): no connection in time means
+            # the database is down or every connection is in use, and the answer is the same as health's.
             e = ApiError(503, "unavailable", "the database cannot be reached; try again", headers={"Retry-After": "5"})
             return Response(e.status, e.body(), e.headers), trace
         except Exception as e:  # a bug: answer 500 and keep serving
@@ -153,7 +153,7 @@ class App:
         try:
             with self.pool.connection(timeout=self.health_timeout) as conn:
                 conn.execute("select 1").fetchone()
-        except (psycopg_pool.PoolTimeout, psycopg.Error):
+        except psycopg.Error:              # the pool's timeout included
             raise ApiError(503, "unavailable", "the database does not answer", headers={"Retry-After": "5"}) from None
         return Response(200, {"status": "ok"})
 

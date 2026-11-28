@@ -174,7 +174,8 @@ class TableBackstopTest(DbTestCase):
             self.as_owner(f"insert into versions ({cols}) values ({', '.join(['%s'] * len(row))})",
                           list(row.values()))
         for over in ({"path": "games"}, {"path": "Games/x"}, {"path": "games/../x"}, {"version": 0},
-                     {"write_id": "XYZ"}, {"kind": "patch"}, {"body": None}, {"body": "[1]"},
+                     {"write_id": "XYZ"}, {"write_id": "3fa9c2e"}, {"write_id": "3fa9c2e1a"},
+                     {"write_id": "3FA9C2E1"}, {"kind": "patch"}, {"body": None}, {"body": "[1]"},
                      {"kind": "delete"}, {"token_id": "ffffffffffffffff"}):
             with self.subTest(over=over):
                 with self.assertRaises(psycopg.Error):

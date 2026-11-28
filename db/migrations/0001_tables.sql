@@ -35,7 +35,7 @@ create table versions (
                     and path ~ '^[a-z0-9][a-z0-9._-]{0,63}(/[a-z0-9][a-z0-9._-]{0,63})+$'),
   version    integer not null check (version >= 1),
   -- the random part of the etag (§4): `<version>-<write_id>`
-  write_id   text not null check (write_id ~ '^[0-9a-f]{8,32}$'),
+  write_id   text not null check (write_id ~ '^[0-9a-f]{8}$'),
   -- the document; null for a tombstone
   body       jsonb check (jsonb_typeof(body) = 'object'),
   kind       text not null check (kind in ('put', 'delete')),

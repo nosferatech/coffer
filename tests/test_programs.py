@@ -11,9 +11,14 @@ import subprocess
 import sys
 import tempfile
 import threading
+import uuid
 from typing import List
 
-from harness import ROOT, SERVICE, ServiceTestCase  # noqa: F401
+from harness import OWNER, ROOT, SERVICE, ServiceTestCase  # noqa: F401
+
+import psycopg  # noqa: E402
+
+import migrate  # noqa: E402
 
 WAIT = 60  # seconds; bounds a hang, never measures speed
 
@@ -129,6 +134,46 @@ class ServiceProgramTest(ProgramTestCase):
         self.assertEqual(p.finish(), 0)
 
 
+class StartCheckTest(ProgramTestCase):
+    """design.md §8: the service checks its own login's rights when it starts, and refuses to start when they are
+    wider than §7 allows (the list comes from public.coffer_login_problems, the rule grants.sql uses)."""
+
+    def refused(self, settings: str) -> str:
+        p = self.service(settings)
+        self.assertEqual(p.finish(), 2, p.seen)
+        return "\n".join(p.seen)
+
+    def starts(self, settings: str) -> None:
+        p = self.service(settings)
+        p.wait_for(r"listening on")
+        p.proc.send_signal(signal.SIGTERM)
+        self.assertEqual(p.finish(), 0, p.seen)
+
+    def test_a_right_granted_to_public_after_the_grants_stops_the_start(self):
+        settings = self.settings_file()
+        self.as_owner("grant delete on versions to public")
+        try:
+            self.assertIn("it holds DELETE on versions", self.refused(settings))
+        finally:
+            self.as_owner("revoke delete on versions from public")
+        self.starts(settings)
+
+    def test_default_privileges_that_reach_the_tables_stop_the_start(self):
+        # A database set-up that gives the login every right on tables made later, followed by the migrations
+        # that make Coffer's tables, without db/grants.sql afterwards.
+        dbname = "p_" + uuid.uuid4().hex[:12]
+        self.cluster.sql("postgres", f"create database {dbname} owner {OWNER}")
+        self.addCleanup(self.cluster.sql, "postgres", f"drop database {dbname} with (force)")
+        owner = self.cluster.dsn(dbname, OWNER)
+        with psycopg.connect(owner, autocommit=True) as conn:
+            conn.execute(f"alter default privileges in schema public grant all on tables to {SERVICE}")
+        migrate.migrate(owner)
+        settings = self.settings_file(database=self.cluster.dsn(dbname, SERVICE))
+        self.assertIn("it holds DELETE on tokens", self.refused(settings))
+        migrate.grant(owner, SERVICE)
+        self.starts(settings)
+
+
 class AdminTokenCommandTest(ProgramTestCase):
     def run_command(self, *args: str) -> subprocess.CompletedProcess:
         return subprocess.run([sys.executable, "-m", "coffer_service.admin_token"] + list(args), cwd=ROOT,
@@ -158,6 +203,18 @@ class AdminTokenCommandTest(ProgramTestCase):
         self.assertEqual(done.returncode, 2)
         self.assertNotIn("not-a-secret", done.stderr + done.stdout)
         self.assertEqual(self.as_owner("select count(*) from tokens"), [(0,)])
+
+    def test_it_refuses_when_the_login_has_wider_rights(self):
+        # The same check as the service's start (design.md §8), so the command cannot run on a login the service
+        # would refuse.
+        self.as_owner("grant delete on versions to public")
+        try:
+            done = self.run_command(self.settings_file(), "--label", "Operator")
+        finally:
+            self.as_owner("revoke delete on versions from public")
+        self.assertEqual(done.returncode, 2, done.stderr)
+        self.assertIn("it holds DELETE on versions", done.stderr)
+        self.assertEqual((done.stdout, self.as_owner("select count(*) from tokens")), ("", [(0,)]))
 
     def test_a_bad_label_is_refused(self):
         for label in ("", " Operator", "x" * 201):

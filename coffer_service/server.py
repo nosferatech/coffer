@@ -11,7 +11,10 @@ What it promises:
 - A request must arrive whole within `request_deadline` seconds of the connection, however slowly its bytes come;
   otherwise it gets 408 `request_timeout`. A client that sends nothing for `read_timeout` seconds gets the same.
 - Before a connection is closed, the server stops sending and reads away what the client is still sending (a
-  bounded amount, for a bounded time), so a client that sent more than was read still gets the whole answer.
+  bounded amount, for a bounded time), so a client that sent more than was read still gets the whole answer. The
+  exception is the 503 `busy` answer: the accepting thread does not wait, so it reads only what has already
+  arrived, and a client still sending a body then may lose that answer to a reset.
+- A client that resets the connection while sending its request costs one ordinary log line (status `reset`).
 - One log line per request: method, route, status, the token's id and label, duration (§8). Never a token, a
   body or a connection string.
 - SIGTERM (or SIGINT) stops it gracefully: it stops accepting, lets the requests it has accepted finish (for up to
@@ -39,14 +42,15 @@ READ_TIMEOUT = 20.0       # seconds one read may wait for the client
 REQUEST_DEADLINE = 30.0   # seconds the whole request may take to arrive
 DRAIN_SECONDS = 2.0       # how long a closing connection reads away what the client still sends
 GRACE = 30.0
+START_WAIT = 30.0         # seconds the start waits for the database, to check the login's rights
 
 
-def log_line(method: Optional[str], trace: Trace, status: int, started: float) -> None:
+def log_line(method: Optional[str], trace: Trace, status: "int | str", started: float) -> None:
     token = trace.token_id or "-"
     label = json.dumps(trace.label, ensure_ascii=False) if trace.label is not None else "-"
     refused = f" refused={json.dumps(trace.refused)}" if trace.refused else ""
     method = method if method and method.isalpha() and len(method) <= 16 else "-"
-    log.info("%s %s %d token=%s label=%s%s %dms", method, trace.route, status, token, label, refused,
+    log.info("%s %s %s token=%s label=%s%s %dms", method, trace.route, status, token, label, refused,
              int((time.monotonic() - started) * 1000))
 
 
@@ -113,7 +117,12 @@ class Handler(BaseHTTPRequestHandler):
         self.command, self.request_version, self.answered = None, "HTTP/1.0", False
 
     def handle(self) -> None:
-        self.handle_one_request()
+        started = time.monotonic()
+        try:
+            self.handle_one_request()
+        except ConnectionError:      # the client reset or closed the connection while sending: one ordinary line
+            log_line(self.command, Trace(), "reset", started)
+            return
         if self.reader.timed_out and not self.answered:
             self.send_error(HTTPStatus.REQUEST_TIMEOUT)
 
@@ -246,19 +255,27 @@ class Server(HTTPServer):
         return taken == self.max_connections
 
 
-def _bound_each_session(conn: Any) -> None:
-    """Every pooled connection ends a statement that runs too long, and a transaction left open."""
+def prepare_session(conn: Any) -> None:
+    """Every pooled connection reads Coffer's tables from the schema public only (pg_temp last, so a temporary table
+    cannot stand in for one, and no schema named like the login is searched), ends a statement that runs too long,
+    and ends a transaction left open."""
+    conn.execute("set search_path = public, pg_temp")
     conn.execute("set statement_timeout = '10s'")
     conn.execute("set idle_in_transaction_session_timeout = '15s'")
 
 
+def login_problems(conn: Any) -> List[str]:
+    """What is wrong with the rights of the connection's login (design.md §7), from the rule the migrations
+    installed; empty when nothing is."""
+    return [row[0] for row in conn.execute("select public.coffer_login_problems(current_user)").fetchall()]
+
+
 def open_pool(settings: Settings, timeout: float = 5.0) -> Any:
-    """The database pool. It opens in the background, so the service starts while the database is down (health then
-    answers 503); `timeout` is how long a request waits for a connection."""
+    """The database pool, opening in the background; `timeout` is how long a request waits for a connection."""
     import psycopg_pool
     pool = psycopg_pool.ConnectionPool(
         settings.database, min_size=1, max_size=settings.pool_size, timeout=timeout, open=False,
-        kwargs={"autocommit": True, "connect_timeout": 5}, configure=_bound_each_session,
+        kwargs={"autocommit": True, "connect_timeout": 5}, configure=prepare_session,
         # Test each connection as it is handed out, so one the database dropped (a restart) is replaced first.
         check=psycopg_pool.ConnectionPool.check_connection)
     pool.open(wait=False)
@@ -294,6 +311,22 @@ def main(argv: List[str]) -> int:
     def stop(signum: int, frame: Any) -> None:
         log.info("stopping (signal %d)", signum)
         threading.Thread(target=server.shutdown, daemon=True).start()   # shutdown() waits for serve_forever
+
+    # The login's rights are checked before anything is served (design.md §8); the database must answer for that.
+    import psycopg
+    try:
+        with server.app.pool.connection(timeout=START_WAIT) as conn:
+            problems = login_problems(conn)
+    except psycopg.Error as e:
+        log.error("cannot check the service login's rights, so not starting: %s", type(e).__name__)
+        server.server_close()
+        server.app.pool.close()
+        return 1
+    if problems:
+        log.error("the service login has rights beyond design.md section 7, so not starting: %s", "; ".join(problems))
+        server.server_close()
+        server.app.pool.close()
+        return 2
 
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)

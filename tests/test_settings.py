@@ -94,7 +94,10 @@ class SettingsTest(unittest.TestCase):
                          # the password of the client certificate's key is a secret as well
                          "host=localhost dbname=coffer sslpassword=not-a-secret",
                          "postgresql://localhost/coffer?sslmode=verify-full&sslpassword=not-a-secret",
-                         "postgresql://localhost/coffer?ssl%70assword=not-a-secret"):
+                         "postgresql://localhost/coffer?ssl%70assword=not-a-secret",
+                         # libpq starts the next keyword right after a closing quote
+                         "user='coffer'password=not-a-secret host=localhost",
+                         "user='coffer'sslpassword=not-a-secret host=localhost"):
             with self.subTest(conninfo=conninfo):
                 with self.assertRaises(SettingsError) as caught:
                     parse(with_(database=conninfo))
@@ -110,7 +113,9 @@ class SettingsTest(unittest.TestCase):
                          "host=localhost dbname=passwords user=coffer",
                          "postgresql://localhost/coffer?sslmode=require&application_name=password-reset",
                          "postgresql://localhost/passwords?sslcert=/etc/coffer/client.crt",
-                         "postgresql://coffer%3Aops@localhost/coffer"):
+                         "postgresql://coffer%3Aops@localhost/coffer",
+                         "host=localhost dbname=coffer application_name='nightly backup' user='coffer'",
+                         "host=localhost options='-c search_path=public' user=coffer"):
             with self.subTest(conninfo=conninfo):
                 refuse_password(conninfo)
                 self.assertEqual(parse(with_(database=conninfo)).database, conninfo)

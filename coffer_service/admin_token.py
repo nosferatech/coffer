@@ -20,10 +20,20 @@ from . import scopes, tokens
 from .settings import SettingsError, load
 
 
+class LoginProblems(Exception):
+    pass
+
+
 def make(conninfo: str, label: str) -> "tuple[str, str]":
-    """Store a new admin token (no minter, no expiry); return (id, secret)."""
+    """Store a new admin token (no minter, no expiry); return (id, secret). Refuses, storing nothing, when the
+    login's rights are wider than design.md §7 allows, as the service refuses to start."""
     import psycopg
+    from .server import login_problems, prepare_session
     with psycopg.connect(conninfo, autocommit=True, connect_timeout=10) as conn:
+        prepare_session(conn)
+        problems = login_problems(conn)
+        if problems:
+            raise LoginProblems("; ".join(problems))
         return tokens.create(conn, label, [scopes.ADMIN])
 
 
@@ -45,6 +55,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     import psycopg
     try:
         token_id, secret = make(settings.database, args.label)
+    except LoginProblems as e:
+        print(f"admin_token: the service login has rights beyond design.md section 7: {e}", file=sys.stderr)
+        return 2
     except psycopg.Error as e:
         print(f"admin_token: the database refused: {type(e).__name__}: {str(e).splitlines()[0] if str(e) else ''}",
               file=sys.stderr)

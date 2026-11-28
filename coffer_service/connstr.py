@@ -12,7 +12,8 @@ from urllib.parse import parse_qsl, urlsplit
 # The libpq keywords whose value is a secret: the login's password, and the password of the client key.
 SECRET_KEYWORDS = ("password", "sslpassword")
 _URI = re.compile(r"(?i)^postgres(?:ql)?://")
-_KEYWORD = re.compile(r"(?i)(?:^|\s)(?:ssl)?password\s*=")
+# A keyword starts the string, follows white space, or follows the closing quote of the value before it.
+_KEYWORD = re.compile(r"(?i)(?:^|[\s'])(?:ssl)?password\s*=")
 
 
 class PasswordInConnectionString(ValueError):
@@ -23,8 +24,9 @@ def holds_password(conninfo: str) -> bool:
     """True when `conninfo` gives a password, in either of libpq's forms.
 
     URI form: a `user:secret@` part, or a query key that is a secret keyword once percent-decoded (libpq decodes it,
-    so `?%70assword=` is a password). Key=value form: a secret keyword anywhere. Keywords are compared without
-    regard to case, which refuses a little more than libpq would read.
+    so `?%70assword=` is a password). Key=value form: a secret keyword at the start, after white space or right after
+    a quoted value (`user='x'password=y`). Keywords are compared without regard to case, and a keyword-like text
+    inside a quoted value is refused too: a little more than libpq would read, never less.
     """
     if _URI.match(conninfo):
         parts = urlsplit(conninfo)

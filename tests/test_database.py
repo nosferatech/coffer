@@ -42,7 +42,7 @@ class MigrateTest(EmptyDatabase):
         # §7: collections (path, created_at, dropped_at); tokens (id, token_hash, label, scopes, minted_by,
         # created_at, expires_at, revoked_at); versions (path, version, write_id, body, kind, written_at, token_id,
         # writer).
-        self.assertEqual(migrate.migrate(self.owner_dsn), ["0001_tables.sql"])
+        self.assertEqual(migrate.migrate(self.owner_dsn), ["0001_tables.sql", "0002_login_check.sql"])
         columns = {}
         for table, column, kind in self.as_owner(
                 "select table_name, column_name, data_type from information_schema.columns "
@@ -79,19 +79,19 @@ class MigrateTest(EmptyDatabase):
 
     def test_an_applied_file_that_is_missing_is_refused(self):
         d = self.copy_migrations()
-        with open(os.path.join(d, "0002_more.sql"), "w") as f:
+        with open(os.path.join(d, "0902_more.sql"), "w") as f:
             f.write("create table more (x int);\n")
         migrate.migrate(self.owner_dsn, d)
-        os.remove(os.path.join(d, "0002_more.sql"))
+        os.remove(os.path.join(d, "0902_more.sql"))
         with self.assertRaisesRegex(migrate.MigrationError, "missing"):
             migrate.migrate(self.owner_dsn, d)
 
     def test_a_new_file_numbered_below_an_applied_one_is_refused(self):
         d = self.copy_migrations()
-        with open(os.path.join(d, "0003_more.sql"), "w") as f:
+        with open(os.path.join(d, "0903_more.sql"), "w") as f:
             f.write("create table more (x int);\n")
         migrate.migrate(self.owner_dsn, d)
-        with open(os.path.join(d, "0002_late.sql"), "w") as f:
+        with open(os.path.join(d, "0901_late.sql"), "w") as f:
             f.write("create table late (x int);\n")
         with self.assertRaisesRegex(migrate.MigrationError, "numbered below"):
             migrate.migrate(self.owner_dsn, d)
@@ -106,21 +106,22 @@ class MigrateTest(EmptyDatabase):
     def test_a_failing_file_leaves_nothing_behind(self):
         d = self.copy_migrations()
         migrate.migrate(self.owner_dsn, d)
-        with open(os.path.join(d, "0002_bad.sql"), "w") as f:
+        with open(os.path.join(d, "0902_bad.sql"), "w") as f:
             f.write("create table half (x int);\nselect no_such_function();\n")
         with self.assertRaises(SqlError):
             migrate.migrate(self.owner_dsn, d)
         self.assertEqual(self.as_owner("select to_regclass('half') is null"), [(True,)])
-        self.assertEqual(self.as_owner("select name from schema_migrations"), [("0001_tables.sql",)])
+        self.assertEqual(self.as_owner("select name from schema_migrations order by name"),
+                         [("0001_tables.sql",), ("0002_login_check.sql",)])
 
     def test_a_second_runner_that_read_the_bookkeeping_too_early_applies_nothing(self):
         # The promise of migrate.py: two runners at once cannot both apply a file. The race is scripted: the
-        # second runner read schema_migrations before the first recorded 0002, so it applies 0002 again.
+        # second runner read schema_migrations before the first recorded 0902, so it applies 0902 again.
         d = self.copy_migrations()
-        with open(os.path.join(d, "0002_seed.sql"), "w") as f:
+        with open(os.path.join(d, "0902_seed.sql"), "w") as f:
             f.write("create table if not exists seeds (n int);\ninsert into seeds values (1);\n")
         migrate.migrate(self.owner_dsn, d)
-        stale = {"0001_tables.sql": migrate.applied(self.owner_dsn)["0001_tables.sql"]}
+        stale = {name: digest for name, digest in migrate.applied(self.owner_dsn).items() if name != "0902_seed.sql"}
         real = migrate.applied
         migrate.applied = lambda conninfo: stale
         try:
@@ -282,7 +283,7 @@ class GrantsTest(DbTestCase):
 
     def test_the_grants_refuse_a_superuser_the_owner_and_a_missing_login(self):
         for login, message in (("postgres", "superuser"), (OWNER, "owns the database"),
-                               ("no_such_role", "no role named")):
+                               ("no_such_role", "does not exist")):
             with self.subTest(login=login):
                 with self.assertRaisesRegex(SqlError, message):
                     migrate.grant(self.owner_dsn, login)
@@ -307,7 +308,8 @@ class GrantsRefuseTest(DbTestCase):
         self.cluster.sql("postgres", f"create role {name} {options}")
         self.addCleanup(self.cluster.sql, "postgres", f"drop role {name}")
         self.addCleanup(self.cluster.sql, self.dbname,
-                        f"revoke all on collections, tokens, versions from {name}")
+                        f"revoke all on collections, tokens, versions from {name}; "
+                        f"revoke all on schema public from {name}; revoke all on database {self.dbname} from {name}")
         return name
 
     def assertRefused(self, dsn: str, login: str, message: str) -> None:
@@ -335,7 +337,7 @@ class GrantsRefuseTest(DbTestCase):
         login = self.role()
         self.cluster.sql(self.dbname, f"alter table versions owner to {login}")
         self.addCleanup(self.cluster.sql, self.dbname, f"alter table versions owner to {OWNER}")
-        self.assertRefused(self.super_dsn, login, "owns a table")
+        self.assertRefused(self.super_dsn, login, "owns the table versions")
 
     def test_a_member_of_the_owner_that_does_not_inherit_is_refused(self):
         # It holds none of the owner's rights itself, but `set role coffer_owner` gives them all.
@@ -354,6 +356,39 @@ class GrantsRefuseTest(DbTestCase):
         login = self.role()
         self.cluster.sql("postgres", f"grant pg_write_all_data to {login}")
         self.assertRefused(self.owner_dsn, login, "is a member of")
+
+    def test_a_login_with_role_attributes_beyond_login_is_refused(self):
+        for attribute, message in (("createdb", "CREATEDB"), ("replication", "REPLICATION"),
+                                   ("bypassrls", "BYPASSRLS")):
+            with self.subTest(attribute=attribute):
+                self.assertRefused(self.owner_dsn, self.role(f"login {attribute}"), message)
+
+    def test_a_login_that_can_create_in_the_schema_is_refused(self):
+        # It could plant a function an owner's unqualified call would prefer (the CVE-2018-1058 pattern).
+        login = self.role()
+        self.as_owner(f"grant create on schema public to {login}")
+        self.assertRefused(self.owner_dsn, login, "can create objects in the schema public")
+
+    def test_create_in_the_schema_through_public_is_refused(self):
+        self.as_owner("grant create on schema public to public")
+        try:
+            with self.assertRaisesRegex(SqlError, "can create objects in the schema public"):
+                migrate.grant(self.owner_dsn, SERVICE)
+        finally:
+            self.as_owner("revoke create on schema public from public")
+        migrate.grant(self.owner_dsn, SERVICE)
+
+    def test_a_login_that_can_create_schemas_is_refused(self):
+        # It could make a schema of its own name, which the default search_path ("$user", public) reads first.
+        login = self.role()
+        self.as_owner(f"grant create on database {self.dbname} to {login}")
+        self.assertRefused(self.owner_dsn, login, "can create schemas")
+
+    def test_a_schema_named_like_the_login_is_refused(self):
+        login = self.role()
+        self.cluster.sql(self.dbname, f"create schema {login}")
+        self.addCleanup(self.cluster.sql, self.dbname, f"drop schema {login} cascade")
+        self.assertRefused(self.owner_dsn, login, "a schema named like it")
 
     def test_a_login_that_can_create_roles_is_refused(self):
         login = self.role("login createrole")

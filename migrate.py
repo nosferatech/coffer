@@ -11,6 +11,7 @@ PATH).
 What it promises:
 - The files in db/migrations/ are named NNNN_name.sql and applied in name order, each one in a single transaction
   together with the row in `schema_migrations` that records it, so a file that fails leaves nothing behind.
+- Coffer's tables are in the schema public: each file runs with the search_path `public, pg_temp`.
 - Two runners at once cannot both apply a file: the second fails when it records the file (the name is the
   primary key of `schema_migrations`), and its transaction leaves nothing behind.
 - A file that was applied and has changed since is refused (its SHA-256 is recorded): add a new migration instead.
@@ -33,7 +34,7 @@ GRANTS = os.path.join(HERE, "db", "grants.sql")
 NAME = re.compile(r"^[0-9]{4}_[a-z0-9_]+\.sql$")
 
 BOOKKEEPING = """
-create table if not exists schema_migrations (
+create table if not exists public.schema_migrations (
   name       text primary key,
   sha256     text not null,
   applied_at timestamptz not null default now()
@@ -56,7 +57,7 @@ def migration_files(directory: str) -> List[str]:
 def applied(conninfo: str) -> Dict[str, str]:
     psql(conninfo, BOOKKEEPING)
     out = {}
-    for line in psql(conninfo, "select name || ' ' || sha256 from schema_migrations").splitlines():
+    for line in psql(conninfo, "select name || ' ' || sha256 from public.schema_migrations").splitlines():
         name, digest = line.split(" ")
         out[name] = digest
     return out
@@ -82,8 +83,10 @@ def migrate(conninfo: str, directory: Optional[str] = None) -> List[str]:
             continue
         if name < newest:
             raise MigrationError(f"{name} is new but numbered below {newest}, which is applied; renumber it")
-        script = ("begin;\n" + raw.decode("utf-8") + "\n;\n"
-                  "insert into schema_migrations (name, sha256) values (:'coffer_name', :'coffer_sha256');\n"
+        script = ("begin;\n"
+                  "set local search_path = public, pg_temp;\n"      # the tables go in public, whoever runs this
+                  + raw.decode("utf-8") + "\n;\n"
+                  "insert into public.schema_migrations (name, sha256) values (:'coffer_name', :'coffer_sha256');\n"
                   "commit;\n")
         psql(conninfo, script, {"coffer_name": name, "coffer_sha256": digest})
         result.append(name)

@@ -1,6 +1,9 @@
 """The HTTP service of step 1 (design.md §12): health, whoami, the token check, and the rules every answer follows.
 Each test runs the real server on a free port against its own database, connected as the service's login."""
+import logging
 import socket
+import struct
+import threading
 import unittest
 from datetime import datetime
 
@@ -262,6 +265,25 @@ class ServiceLoginTest(ServiceTestCase):
         with self.server.app.pool.connection() as conn:
             self.assertEqual(conn.execute("select current_user").fetchone()[0], SERVICE)
 
+    def test_every_pooled_session_has_its_limits_and_search_path(self):
+        with self.server.app.pool.connection() as conn:
+            self.assertEqual(conn.execute("show statement_timeout").fetchone()[0], "10s")
+            self.assertEqual(conn.execute("show idle_in_transaction_session_timeout").fetchone()[0], "15s")
+            self.assertEqual(conn.execute("show search_path").fetchone()[0], "public, pg_temp")
+
+    def test_a_table_in_a_schema_named_like_the_login_is_not_read(self):
+        # The default search_path is "$user", public: a schema named like the login would be read first.
+        from coffer_service import tokens as token_module
+        real_id, real = self.make_token(["read:games"])
+        self.cluster.sql(self.dbname, f"create schema {SERVICE} authorization {SERVICE}")
+        self.cluster.sql(self.dbname, f"create table {SERVICE}.tokens (like public.tokens including all)")
+        forged = token_module.new_secret()
+        self.cluster.sql(self.dbname, f"insert into {SERVICE}.tokens (id, token_hash, label, scopes) values "
+                                      f"('00000000000000ff', '\\x{token_module.hash_secret(forged).hex()}', "
+                                      "'forged', '{admin}')")
+        self.assertEqual(self.call("GET", "/v1/whoami", token=forged)[0], 401)
+        self.assertEqual(self.call("GET", "/v1/whoami", token=real)[0], 200)
+
 
 class LogTest(ServiceTestCase):
     """§8: "The service logs one line per request (method, route, status, the token's id and label, duration) and
@@ -335,6 +357,49 @@ class RequestDeadlineTest(ServiceTestCase):
         self.assertIn(b"\r\nCache-Control: no-store\r\n", head)
         self.assertIn(b'"error":"request_timeout"', body)
         self.assertEqual(self.call("GET", "/v1/health")[0], 200)          # the one slot is free again
+
+
+    def test_a_head_that_keeps_trickling_is_answered_408_at_the_deadline(self):
+        # A byte every 0.1 s keeps each read short, so only the whole-request deadline can end this request.
+        self.server.request_deadline = 0.5
+        self.server.read_timeout = 600
+        stop = threading.Event()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=60) as held:
+            held.sendall(b"GET /v1/health HTTP/1.1\r\nX-Slow: ")
+
+            def trickle():
+                while not stop.wait(0.1):
+                    try:
+                        held.sendall(b"a")
+                    except OSError:
+                        return
+            sender = threading.Thread(target=trickle, daemon=True)
+            sender.start()
+            try:
+                answer = read_all(held)
+            finally:
+                stop.set()
+                sender.join()
+        self.assertTrue(answer.startswith(b"HTTP/1.0 408 "), answer[:60])
+        self.assertIn(b'"error":"request_timeout"', answer)
+
+
+class ResetTest(ServiceTestCase):
+    max_connections = 1
+
+    def test_a_client_reset_is_one_ordinary_log_line_and_no_error(self):
+        # A remote client can reset a connection at will; that must not write tracebacks into the error log.
+        with self.assertLogs("coffer", level="INFO") as logs:
+            s = socket.create_connection(("127.0.0.1", self.port), timeout=30)
+            s.sendall(b"GET /v1/health HTTP/1.1\r\nX-Half: ")
+            s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))   # close sends a reset
+            s.close()
+            # With one slot, the next request is served only once the reset connection's thread is done.
+            while self.call("GET", "/v1/health")[0] != 200:
+                pass
+        self.assertEqual([r.levelname for r in logs.records if r.levelno >= logging.WARNING], [])
+        self.assertEqual(len([r for r in logs.records if " reset " in r.getMessage()]), 1,
+                         [r.getMessage() for r in logs.records])
 
 
 class UnreadBodyTest(ServiceTestCase):

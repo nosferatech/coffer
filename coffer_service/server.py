@@ -1,4 +1,4 @@
-"""The HTTP layer and the program: the standard library's threaded server around `App`.
+"""The HTTP layer and the program: the standard library's HTTP server around `App`, one thread per request.
 
     python3 -m coffer_service SETTINGS.json
 
@@ -6,8 +6,12 @@ What it promises:
 - Every answer, errors included, is JSON and carries `Cache-Control: no-store`; no answer carries a CORS header
   (design.md §5). Errors are `{"error": "<code>", "message": "<text>"}`, also for a request the standard library
   cannot parse.
-- Each connection serves one request and is closed. A client that sends nothing for TIMEOUT seconds is dropped.
-  At most `max_connections` requests are served at once; a connection beyond that gets 503 at once.
+- Each connection serves one request and is then closed.
+- At most `max_connections` requests are served at once; a connection beyond that gets 503 `busy` at once.
+- A request must arrive whole within `request_deadline` seconds of the connection, however slowly its bytes come;
+  otherwise it gets 408 `request_timeout`. A client that sends nothing for `read_timeout` seconds gets the same.
+- Before a connection is closed, the server stops sending and reads away what the client is still sending (a
+  bounded amount, for a bounded time), so a client that sent more than was read still gets the whole answer.
 - One log line per request: method, route, status, the token's id and label, duration (§8). Never a token, a
   body or a connection string.
 - SIGTERM (or SIGINT) stops it gracefully: it stops accepting, lets the requests it has accepted finish (for up to
@@ -15,21 +19,25 @@ What it promises:
 """
 from __future__ import annotations
 
+import io
 import json
 import logging
 import signal
+import socket
 import sys
 import threading
 import time
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, List, Optional
 
 from .app import App, Request, Response, Trace
 from .settings import Settings, SettingsError, load
 
 log = logging.getLogger("coffer")
-TIMEOUT = 20.0
+READ_TIMEOUT = 20.0       # seconds one read may wait for the client
+REQUEST_DEADLINE = 30.0   # seconds the whole request may take to arrive
+DRAIN_SECONDS = 2.0       # how long a closing connection reads away what the client still sends
 GRACE = 30.0
 
 
@@ -46,10 +54,47 @@ def encode(response: Response) -> bytes:
     return json.dumps(response.body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def read_away(sock: socket.socket, max_bytes: int, seconds: float) -> None:
+    """Read and drop what the peer sends, until it closes, `max_bytes` have come, or `seconds` have passed.
+    With `seconds` 0 it takes only what has already arrived and never waits."""
+    until = time.monotonic() + seconds
+    while max_bytes > 0:
+        sock.settimeout(max(0.0, until - time.monotonic()))
+        try:
+            chunk = sock.recv(min(65536, max_bytes))
+        except OSError:          # nothing more within the time (a timeout, or nothing waiting), or a reset
+            return
+        if not chunk:
+            return
+        max_bytes -= len(chunk)
+
+
+class DeadlineReader(io.RawIOBase):
+    """The request's bytes from the socket, with no read waiting past a fixed moment or longer than `per_read`."""
+
+    def __init__(self, sock: socket.socket, until: float, per_read: float):
+        self.sock, self.until, self.per_read = sock, until, per_read
+        self.timed_out = False
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        left = self.until - time.monotonic()
+        if left <= 0:
+            self.timed_out = True
+            raise socket.timeout("the request did not arrive in time")
+        self.sock.settimeout(min(left, self.per_read))
+        try:
+            return self.sock.recv_into(buffer)
+        except socket.timeout:
+            self.timed_out = True
+            raise
+
+
 class Handler(BaseHTTPRequestHandler):
     server_version = "coffer"
     sys_version = ""
-    timeout = TIMEOUT
     server: "Server"
 
     def __getattr__(self, name: str) -> Any:
@@ -58,6 +103,19 @@ class Handler(BaseHTTPRequestHandler):
         if name.startswith("do_"):
             return self._serve
         raise AttributeError(name)
+
+    def setup(self) -> None:
+        super().setup()
+        self.rfile.close()       # the standard library's reader is replaced by one that keeps the deadline
+        self.reader = DeadlineReader(self.connection, time.monotonic() + self.server.request_deadline,
+                                     self.server.read_timeout)
+        self.rfile = io.BufferedReader(self.reader)
+        self.command, self.request_version, self.answered = None, "HTTP/1.0", False
+
+    def handle(self) -> None:
+        self.handle_one_request()
+        if self.reader.timed_out and not self.answered:
+            self.send_error(HTTPStatus.REQUEST_TIMEOUT)
 
     def log_message(self, format: str, *args: Any) -> None:
         pass  # the request's log line is written by _serve and send_error
@@ -71,83 +129,107 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_error(self, code: int, message: Optional[str] = None, explain: Optional[str] = None) -> None:
         """The standard library calls this for a request it cannot parse (a bad request line, headers too long, an
-        unsupported HTTP version). The answer keeps the service's error shape."""
+        unsupported HTTP version), and `handle` for one that did not arrive in time. The answer keeps the
+        service's error shape."""
         started = time.monotonic()
         try:
-            phrase = HTTPStatus(code).phrase
+            name = HTTPStatus(code).phrase.lower().replace(" ", "_").replace("-", "_")
         except ValueError:
-            phrase = "Error"
+            name = "bad_request"
+        text = ("the request did not arrive in time" if code == HTTPStatus.REQUEST_TIMEOUT
+                else "the request could not be read")
         self.close_connection = True
-        self._send(Response(code, {"error": phrase.lower().replace(" ", "_").replace("-", "_"),
-                                   "message": "the request could not be read"}))
+        self._send(Response(code, {"error": name, "message": text}))
         log_line(None, Trace(), code, started)
 
     def _send(self, response: Response) -> None:
-        payload = encode(response)
+        body = encode(response)
+        headers = {"Content-Type": "application/json", "Content-Length": str(len(body)),
+                   "Cache-Control": "no-store", "Connection": "close", **response.headers}
+        # The standard library would write neither a status line nor headers for an HTTP/0.9 request, and treats
+        # an unreadable request line as one; every answer here has both.
         if self.request_version == "HTTP/0.9":
-            # The standard library writes no status line and no headers for an HTTP/0.9 request (and treats an
-            # unreadable request line as one); every answer here carries its headers.
             self.request_version = "HTTP/1.0"
+        self.answered = True
         try:
+            self.connection.settimeout(self.server.read_timeout)    # the reader may have left a short timeout
             self.send_response(response.status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.send_header("Cache-Control", "no-store")
-            self.send_header("Connection", "close")
-            for name, value in response.headers.items():
+            for name, value in headers.items():
                 self.send_header(name, value)
             self.end_headers()
             if self.command != "HEAD":
-                self.wfile.write(payload)
-        except OSError:
-            pass  # the client went away
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            pass  # nobody is left to read the answer; the log line still records it
 
 
 BUSY = Response(503, {"error": "busy", "message": "the service is serving as many requests as it can; try again"},
                 {"Retry-After": "1"})
 
 
-class Server(ThreadingHTTPServer):
-    """A threaded HTTP server that serves at most `max_connections` requests at once."""
+class Server(HTTPServer):
+    """The HTTP server: each accepted connection is served on a thread of its own while a slot is free (at most
+    `max_connections`); a connection that finds none is answered 503 by the accepting thread and closed."""
 
-    daemon_threads = True      # stop() waits for requests itself, through the slots
-    block_on_close = False
     request_queue_size = 64
 
     def __init__(self, settings: Settings, app: App):
         self.app = app
         self.max_connections = settings.max_connections
         self.slots = threading.BoundedSemaphore(settings.max_connections)
+        self.read_timeout = READ_TIMEOUT
+        self.request_deadline = REQUEST_DEADLINE
+        self.drain_bytes = settings.max_restore_bytes + 65536
         super().__init__((settings.listen_address, settings.listen_port), Handler)
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self.slots.acquire(blocking=False):
-            self._refuse(request)
+            self.refuse(request)
             return
+        worker = threading.Thread(target=self.serve_in_slot, args=(request, client_address), daemon=True)
         try:
-            super().process_request(request, client_address)
+            worker.start()
         except BaseException:
             self.slots.release()
+            self.shutdown_request(request)
             raise
 
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
+    def serve_in_slot(self, request: Any, client_address: Any) -> None:
+        """Runs on the request's own thread, which holds one slot until the connection is closed."""
         try:
-            super().process_request_thread(request, client_address)
+            self.finish_request(request, client_address)
+        except Exception:
+            log.error("the connection failed", exc_info=True)
         finally:
+            self.close(request, wait=DRAIN_SECONDS)
             self.slots.release()
 
-    def _refuse(self, request: Any) -> None:
+    def refuse(self, request: Any) -> None:
+        """Answer 503 `busy` on the accepting thread, without waiting for anything the client sends."""
         started = time.monotonic()
-        payload = encode(BUSY)
-        head = ("HTTP/1.0 503 Service Unavailable\r\nContent-Type: application/json\r\n"
-                f"Content-Length: {len(payload)}\r\nCache-Control: no-store\r\nRetry-After: 1\r\n"
-                "Connection: close\r\n\r\n").encode("ascii")
+        body = encode(BUSY)
+        lines = ["HTTP/1.0 503 Service Unavailable", "Content-Type: application/json",
+                 f"Content-Length: {len(body)}", "Cache-Control: no-store", "Retry-After: 1", "Connection: close"]
         try:
-            request.sendall(head + payload)
+            request.settimeout(0.5)
+            request.sendall(("\r\n".join(lines) + "\r\n\r\n").encode("ascii") + body)
         except OSError:
             pass
-        self.shutdown_request(request)
+        self.close(request, wait=0.0)
         log_line(None, Trace(), 503, started)
+
+    def close(self, request: Any, wait: float) -> None:
+        """Stop sending, read away what the client still sends (for up to `wait` seconds), and close. Closing with
+        unread bytes would reset the connection, which can destroy an answer the client has not read yet."""
+        try:
+            request.shutdown(socket.SHUT_WR)
+            read_away(request, self.drain_bytes, wait)
+        except OSError:
+            pass
+        request.close()
+
+    def shutdown_request(self, request: Any) -> None:
+        self.close(request, wait=0.0)
 
     def finish(self, grace: float = GRACE) -> bool:
         """After serve_forever has returned: close the listening socket and wait until every accepted request has
@@ -164,22 +246,28 @@ class Server(ThreadingHTTPServer):
         return taken == self.max_connections
 
 
-def open_pool(settings: Settings) -> Any:
-    """The database pool, opening in the background: the service starts even when the database is down, and the
-    health check says so."""
+def _bound_each_session(conn: Any) -> None:
+    """Every pooled connection ends a statement that runs too long, and a transaction left open."""
+    conn.execute("set statement_timeout = '10s'")
+    conn.execute("set idle_in_transaction_session_timeout = '15s'")
+
+
+def open_pool(settings: Settings, timeout: float = 5.0) -> Any:
+    """The database pool. It opens in the background, so the service starts while the database is down (health then
+    answers 503); `timeout` is how long a request waits for a connection."""
     import psycopg_pool
     pool = psycopg_pool.ConnectionPool(
-        settings.database, min_size=1, max_size=settings.pool_size, timeout=5, open=False,
-        check=psycopg_pool.ConnectionPool.check_connection,   # a connection a database restart broke is replaced
-        kwargs={"autocommit": True, "connect_timeout": 5,
-                "options": "-c timezone=UTC -c statement_timeout=10000 -c idle_in_transaction_session_timeout=15000"})
+        settings.database, min_size=1, max_size=settings.pool_size, timeout=timeout, open=False,
+        kwargs={"autocommit": True, "connect_timeout": 5}, configure=_bound_each_session,
+        # Test each connection as it is handed out, so one the database dropped (a restart) is replaced first.
+        check=psycopg_pool.ConnectionPool.check_connection)
     pool.open(wait=False)
     return pool
 
 
-def build(settings: Settings) -> Server:
+def build(settings: Settings, pool_timeout: float = 5.0) -> Server:
     """The server for `settings`, its app holding a pool that is opening; it serves nothing until serve_forever."""
-    pool = open_pool(settings)
+    pool = open_pool(settings, pool_timeout)
     try:
         return Server(settings, App(settings, pool))
     except BaseException:

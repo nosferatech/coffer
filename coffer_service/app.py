@@ -83,10 +83,9 @@ class App:
             return handler(req, token), trace
         except ApiError as e:
             return Response(e.status, e.body(), e.headers), trace
-        except psycopg_pool.PoolTimeout:
-            e = ApiError(503, "busy", "the database is busy; try again", headers={"Retry-After": "2"})
-            return Response(e.status, e.body(), e.headers), trace
-        except psycopg.OperationalError:
+        except (psycopg_pool.PoolTimeout, psycopg.OperationalError):
+            # No connection in time means the database is down or every connection is in use; the client's answer
+            # is the same either way, and the same as health's.
             e = ApiError(503, "unavailable", "the database cannot be reached; try again", headers={"Retry-After": "5"})
             return Response(e.status, e.body(), e.headers), trace
         except Exception as e:  # a bug: answer 500 and keep serving

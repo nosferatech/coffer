@@ -75,10 +75,13 @@ class Cluster:
         self.data = os.path.join(self.dir, "data")
         self.port = free_port()
         self._run("initdb", "-D", self.data, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C")
-        # Not UTC, so that a time written without a zone would show up wrong.
-        opts = (f"-p {self.port} -c listen_addresses=127.0.0.1 -c unix_socket_directories= "
-                "-c fsync=off -c synchronous_commit=off -c full_page_writes=off -c timezone=Pacific/Chatham")
-        self._run("pg_ctl", "-D", self.data, "-o", opts, "-l", os.path.join(self.dir, "log"), "-w", "start")
+        # A cluster that listens on loopback TCP only, trades durability for speed (it is thrown away), and keeps
+        # its clock in a zone far from UTC, so that a time that loses its zone on the way shows up wrong.
+        settings = {"port": str(self.port), "listen_addresses": "'127.0.0.1'", "unix_socket_directories": "''",
+                    "fsync": "off", "synchronous_commit": "off", "timezone": "'Pacific/Chatham'"}
+        with open(os.path.join(self.data, "postgresql.conf"), "a") as conf:
+            conf.writelines(f"{name} = {value}\n" for name, value in settings.items())
+        self._run("pg_ctl", "-D", self.data, "-l", os.path.join(self.dir, "log"), "-w", "start")
         atexit.register(self.stop)
         self.sql("postgres", f"create role {OWNER} login")
         self.sql("postgres", f"create role {SERVICE} login")
@@ -169,8 +172,9 @@ class ServiceTestCase(DbTestCase):
         self.server = self.start(self.settings)
         self.port = self.server.server_address[1]
 
-    def start(self, settings: settings_module.Settings, health_timeout: float = 10.0) -> server_module.Server:
-        srv = server_module.build(settings)
+    def start(self, settings: settings_module.Settings, health_timeout: float = 10.0,
+              pool_timeout: float = 10.0) -> server_module.Server:
+        srv = server_module.build(settings, pool_timeout=pool_timeout)
         srv.app.health_timeout = health_timeout
         thread = threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
         thread.start()
@@ -178,7 +182,7 @@ class ServiceTestCase(DbTestCase):
         def stop() -> None:
             srv.shutdown()
             thread.join()
-            srv.finish(grace=30)
+            srv.finish(grace=10)
             srv.app.pool.close()
         self.addCleanup(stop)
         return srv

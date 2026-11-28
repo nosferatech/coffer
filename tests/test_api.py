@@ -9,15 +9,19 @@ from harness import DAY, SERVICE, ServiceTestCase  # noqa: F401
 from coffer_service import settings as settings_module  # noqa: E402
 
 
+def read_all(sock: socket.socket) -> bytes:
+    chunks = []
+    while True:
+        chunk = sock.recv(65536)
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+
+
 def raw_request(port: int, data: bytes) -> bytes:
     with socket.create_connection(("127.0.0.1", port), timeout=30) as s:
         s.sendall(data)
-        chunks = []
-        while True:
-            chunk = s.recv(65536)
-            if not chunk:
-                return b"".join(chunks)
-            chunks.append(chunk)
+        return read_all(s)
 
 
 class RulesOfEveryAnswerTest(ServiceTestCase):
@@ -103,6 +107,18 @@ class HealthTest(ServiceTestCase):
         status, headers, body = self.call("GET", "/v1/health", port=server.server_address[1])
         self.assertEqual((status, body["error"]), (503, "unavailable"))
         self.assertEqual(headers.get("cache-control"), "no-store")
+
+
+    def test_whoami_answers_503_unavailable_when_the_database_is_down(self):
+        # The same code as health, so a client sees one answer for one cause.
+        from harness import free_port
+        from coffer_service.tokens import new_secret
+        down = settings_module.parse({
+            "database": f"host=127.0.0.1 port={free_port()} dbname=coffer user={SERVICE}",
+            "listen_address": "127.0.0.1", "listen_port": 0, "serves_admin": True})
+        server = self.start(down, pool_timeout=1.0)
+        status, headers, body = self.call("GET", "/v1/whoami", token=new_secret(), port=server.server_address[1])
+        self.assertEqual((status, body["error"]), (503, "unavailable"))
 
 
 class WhoamiTest(ServiceTestCase):
@@ -300,6 +316,36 @@ class ConnectionBoundTest(ServiceTestCase):
         finally:
             held.close()
         self.assertEqual(self.call("GET", "/v1/health")[0], 200)     # the slot was given back
+
+
+class RequestDeadlineTest(ServiceTestCase):
+    """A request's head must arrive within the server's request deadline, however slowly it comes, so that a client
+    trickling bytes cannot hold a slot (design.md §8 also asks the proxy in front for this)."""
+
+    max_connections = 1
+
+    def test_a_head_that_never_ends_is_answered_408_and_its_slot_is_freed(self):
+        self.server.request_deadline = 0.3
+        self.server.read_timeout = 600     # per read: far longer than this test waits, so only the deadline ends it
+        with socket.create_connection(("127.0.0.1", self.port), timeout=60) as held:
+            held.sendall(b"GET /v1/health HTTP/1.1\r\nX-Slow: ")          # and nothing more, ever
+            answer = read_all(held)
+        head, _, body = answer.partition(b"\r\n\r\n")
+        self.assertTrue(head.startswith(b"HTTP/1.0 408 "), answer[:60])
+        self.assertIn(b"\r\nCache-Control: no-store\r\n", head)
+        self.assertIn(b'"error":"request_timeout"', body)
+        self.assertEqual(self.call("GET", "/v1/health")[0], 200)          # the one slot is free again
+
+
+class UnreadBodyTest(ServiceTestCase):
+    def test_a_client_that_sent_a_body_still_reads_the_whole_answer(self):
+        # Closing a socket that holds unread bytes resets the connection, and a reset can throw away the answer
+        # the client has not read yet. Step 1 reads no body, so a body here is never read by the handler.
+        body = b"x" * 2000000
+        data = b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2000000\r\n\r\n" + body
+        answer = raw_request(self.port, data)
+        self.assertTrue(answer.startswith(b"HTTP/1.0 200 "), answer[:60])
+        self.assertTrue(answer.endswith(b'{"status":"ok"}'), answer[-60:])
 
 
 if __name__ == "__main__":

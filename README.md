@@ -15,12 +15,14 @@ collections, minting over the API, backup and the `coffer` command line tool com
 ## What it needs
 
 - Python 3.9 or later, with the two packages in `requirements.txt` (`psycopg` and `psycopg-pool`, pinned with hashes).
-- A Postgres database, and two roles in it:
+- Postgres 15 or later (tested on 16 and 18), a database, and two roles in it:
   - an **owner**, who owns the database and runs the migrations;
   - the **service login**, which the service connects as. It gets exactly the rights of `db/grants.sql` (design.md
-    §7): it can add rows and change two columns, and never delete or rewrite anything. Give it nothing else: the
-    grants script refuses a superuser, a role that can create roles, a member of any other role (a member can
-    `SET ROLE` to it), and the owner of the database, of the schema or of a table.
+    §7): it can add rows and change two columns, and never delete or rewrite anything. Give it nothing else. The
+    grants script and the service's own start check (design.md §7, §8) refuse a login with any role attribute
+    beyond `LOGIN`, a member of any other role (a member can `SET ROLE` to it), the owner of the database, the schema
+    or a table, a login that can create objects (`CREATE` on the database or on the schema `public`, including
+    through `PUBLIC`), and a login with a schema named after it.
 
 Neither connection string holds a password: give each login a password in Postgres and put it in that login's
 password file (`~/.pgpass`, or `passfile=` in the connection string), or use a local `peer` login.
@@ -33,6 +35,22 @@ As a Postgres superuser, once:
 create role coffer_owner login;
 create role coffer login;          -- the service login
 create database coffer owner coffer_owner;
+```
+
+Then, connected to the new database, make sure nobody but its owner can create objects in the schema `public`.
+Postgres 15 and later do not grant this to `PUBLIC` in a new database, but a database created from an older template
+or restored from an older dump may still have it:
+
+```sql
+revoke create on schema public from public;
+```
+
+When you run SQL by hand in this database as the owner or a superuser, give your session a safe `search_path` and
+write Coffer's names in full, so that no object another role could create is picked up by an unqualified name:
+
+```sql
+set search_path = pg_catalog, pg_temp;
+select count(*) from public.versions;
 ```
 
 Then, as the owner, apply the migrations and the grants (again after every upgrade; it applies only what is new):
@@ -81,8 +99,10 @@ python3 -m venv .venv
 .venv/bin/python -m coffer_service settings.json
 ```
 
-It starts even when the database is down (`GET /v1/health` then answers 503 `unavailable`) and logs to standard
-error, one line per request: method, route, status, the token's id and label, the reason a token was refused, and
+Before it serves anything it checks its own login's rights against design.md §7 and refuses to start, listing what
+is wrong, if they are wider or narrower than that (a right granted to `PUBLIC` after the grants, say). It waits up to
+30 seconds for the database for this check and does not start without it. If the database goes down later,
+`GET /v1/health` answers 503 `unavailable`. It logs to standard error, one line per request: method, route, status, the token's id and label, the reason a token was refused, and
 the duration. It never logs a token, a request body or the connection string. SIGTERM or Ctrl-C stops it: it stops
 accepting, lets the requests it has accepted finish (up to 30 seconds) and exits 0.
 
@@ -107,8 +127,8 @@ On the server, with the service's own settings file:
 .venv/bin/python -m coffer_service.admin_token settings.json --label "Operator"
 ```
 
-It connects as the service login (which may add rows to `tokens`), so it needs nothing the service does not. It
-prints the token's secret once, alone on standard output, and the token's id on standard error. Only the secret's
+It connects as the service login (which may add rows to `tokens`), so it needs nothing the service does not, and it
+first makes the same check of the login as the service's start. It prints the token's secret once, alone on standard output, and the token's id on standard error. Only the secret's
 SHA-256 hash is stored, so a secret that is lost cannot be shown again: run the command again for a new admin token.
 Every token after the first is meant to be minted over the API (step 3 of design.md §12).
 

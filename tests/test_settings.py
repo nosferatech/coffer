@@ -87,7 +87,14 @@ class SettingsTest(unittest.TestCase):
         for conninfo in ("host=localhost dbname=coffer user=coffer password=not-a-secret",
                          "password=not-a-secret host=localhost", "host=localhost PASSWORD = not-a-secret",
                          "postgresql://coffer:not-a-secret@localhost/coffer", "postgres://coffer:@localhost/coffer",
-                         "postgresql://localhost/coffer?user=coffer&password=not-a-secret"):
+                         "postgresql://localhost/coffer?user=coffer&password=not-a-secret",
+                         # libpq percent-decodes URI query keys, so this is the password keyword too
+                         "postgresql://localhost/coffer?%70assword=not-a-secret",
+                         "postgresql://localhost/coffer?PASSWORD=not-a-secret",
+                         # the password of the client certificate's key is a secret as well
+                         "host=localhost dbname=coffer sslpassword=not-a-secret",
+                         "postgresql://localhost/coffer?sslmode=verify-full&sslpassword=not-a-secret",
+                         "postgresql://localhost/coffer?ssl%70assword=not-a-secret"):
             with self.subTest(conninfo=conninfo):
                 with self.assertRaises(SettingsError) as caught:
                     parse(with_(database=conninfo))
@@ -100,7 +107,10 @@ class SettingsTest(unittest.TestCase):
                          "host=localhost dbname=coffer passfile=/etc/coffer/pgpass",
                          "postgresql://coffer@localhost/coffer", "postgresql://localhost:5432/coffer",
                          "postgresql://coffer@db.example.org:5432,db2.example.org:5432/coffer?sslmode=require",
-                         "host=localhost dbname=passwords user=coffer"):
+                         "host=localhost dbname=passwords user=coffer",
+                         "postgresql://localhost/coffer?sslmode=require&application_name=password-reset",
+                         "postgresql://localhost/passwords?sslcert=/etc/coffer/client.crt",
+                         "postgresql://coffer%3Aops@localhost/coffer"):
             with self.subTest(conninfo=conninfo):
                 refuse_password(conninfo)
                 self.assertEqual(parse(with_(database=conninfo)).database, conninfo)

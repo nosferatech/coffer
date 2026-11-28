@@ -7,21 +7,38 @@ uses this too.
 from __future__ import annotations
 
 import re
+from urllib.parse import parse_qsl, urlsplit
 
-# key=value form: a `password` keyword anywhere (also catches `?password=` in a URI's query).
-_KEYWORD = re.compile(r"(?i)(^|[\s?&])password\s*=")
-# URI form: `scheme://user:secret@host`, the part between `//` and `@` holding a colon.
-_URI_SECRET = re.compile(r"://[^/@?]*:[^/@?]*@")
+# The libpq keywords whose value is a secret: the login's password, and the password of the client key.
+SECRET_KEYWORDS = ("password", "sslpassword")
+_URI = re.compile(r"(?i)^postgres(?:ql)?://")
+_KEYWORD = re.compile(r"(?i)(?:^|\s)(?:ssl)?password\s*=")
 
 
 class PasswordInConnectionString(ValueError):
     pass
 
 
+def holds_password(conninfo: str) -> bool:
+    """True when `conninfo` gives a password, in either of libpq's forms.
+
+    URI form: a `user:secret@` part, or a query key that is a secret keyword once percent-decoded (libpq decodes it,
+    so `?%70assword=` is a password). Key=value form: a secret keyword anywhere. Keywords are compared without
+    regard to case, which refuses a little more than libpq would read.
+    """
+    if _URI.match(conninfo):
+        parts = urlsplit(conninfo)
+        userinfo = parts.netloc.rpartition("@")[0]
+        if ":" in userinfo:
+            return True
+        keys = (key.lower() for key, _ in parse_qsl(parts.query, keep_blank_values=True))
+        return any(key in SECRET_KEYWORDS for key in keys)
+    return _KEYWORD.search(conninfo) is not None
+
+
 def refuse_password(conninfo: str) -> None:
-    """Raise PasswordInConnectionString when `conninfo` (key=value or URI form) carries a password.
-    The message never repeats the connection string."""
-    if _KEYWORD.search(conninfo) or _URI_SECRET.search(conninfo):
+    """Raise PasswordInConnectionString when `conninfo` gives a password. The message never repeats the string."""
+    if holds_password(conninfo):
         raise PasswordInConnectionString(
             "the connection string holds a password; remove it and put the password in the login's password "
             "file (~/.pgpass, or passfile=...)")

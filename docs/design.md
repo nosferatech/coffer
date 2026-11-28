@@ -1,0 +1,257 @@
+# Coffer: design
+
+Coffer is a small versioned JSON document store: an HTTP service in front of Postgres, and a command line tool. This document is the design and the contract: the code and its tests follow it, and a change to behaviour changes this document in the same pull request. Section 12 says what is built.
+
+## 1. What Coffer is for
+
+Some data is small, is edited by several people and programs, and must have exactly one home: a handful of JSON documents that a web page, a script and a person at a command line all read and change. Coffer is that home.
+
+- **Every change is a new version, and nothing is overwritten or deleted.** A put adds a version and a delete adds a marker, so any accident can be undone from history.
+- **A writer says which version it started from.** If someone else saved in between, the write is refused and nothing is lost silently.
+- **Access is by tokens scoped to paths.** A token can be limited to one document, one collection or a subtree, to reading or to writing, and a token can be allowed to mint narrower tokens.
+- **It is small on purpose.** One Python program with the standard library's HTTP server, one Postgres database, three tables. Coffer does not look inside a document: the application that uses it owns the format.
+
+It is meant for small datasets: tens or hundreds of documents, each up to a few hundred kilobytes, with a few writes a minute.
+
+## 2. Paths, collections and documents
+
+A **document** is one JSON object. A **collection** is a folder of documents, created by an admin with a path. A document's path is its collection's path plus one more segment, the document id.
+
+| Kind | Example |
+| --- | --- |
+| Collection | `games/sheets` |
+| Document | `games/sheets/alice` |
+| Another collection | `games/notes` |
+
+Rules:
+- A segment starts with `a-z` or `0-9` and continues with `a-z`, `0-9`, `-`, `_` and `.`, at most 64 characters. So `.` and `..` are not segments. A whole path is at most 200 characters. A request whose path breaks these rules, or contains a percent sign, gets 400.
+- **No collection path is a prefix of another, compared a whole segment at a time.** So `games/sheets` and `games/sheets/old` cannot both exist, but `games/sheets` and `games/sheets-old` can. Every document path then belongs to exactly one collection: find the one collection that is a prefix of the path, and what is left must be a single segment. **A dropped collection still counts for this rule**, so its path, and the paths of its documents, stay reserved.
+- A document has no children. It is a JSON object of at most 256 KiB (a setting). Coffer does not check what is inside; the application that uses it owns its own format.
+- **Coffer keeps the JSON value, not its bytes.** Key order and white space are not preserved, and two documents are equal when their values are equal. A string that contains the character `\u0000` is refused (400), because Postgres cannot store it.
+
+## 3. Tokens and scopes
+
+A token is `coffer_` followed by 43 random characters (32 random bytes), shown once when it is minted. Coffer stores only its SHA-256 hash, with a random id (the handle used to list and revoke it), a label, its scopes, an optional expiry, the token that minted it and the time it was created or revoked. It is sent as `Authorization: Bearer <token>`. A missing, unknown, expired or revoked token gets 401. A token is too long to guess, so failed attempts are not counted or limited.
+
+**One rule makes the scopes nest: a permission covers everything weaker or narrower than itself.**
+- `admin` covers everything: every `write`, `read` and `mint` on every path, plus creating and dropping collections and managing every token.
+- `write:<path>` covers `read:<path>`, and creating, changing and deleting documents at that path.
+- A scope on a path covers the same scope on every path below it, a whole segment at a time. `read:games` covers every collection under `games`. `read:games/sheets/alice` covers one document.
+
+**`mint:<path>` lets a token make other tokens, but never stronger than itself.**
+- A token with `mint:<path>` can mint a token whose scopes are `read:<q>` or `write:<q>`, where `<q>` is at or below `<path>` **and the minting token itself holds that scope** (its own `write` covers `read`, so a token with `write:games/sheets` and `mint:games/sheets` can mint `read` or `write` at any path under `games/sheets`, and nothing wider).
+- It can never mint `admin` or `mint`, so delegation stops after one step. Only an admin mints those.
+- It can list and revoke only the tokens it minted. An admin sees and revokes all of them.
+- **A token minted by a `mint` token lives only as long as its minter.** When the minter is revoked or expires, every token it minted stops working at once. A minted token's expiry cannot be later than its minter's: a later one asked for is shortened to the minter's, and the answer says the expiry it got. `whoami` and the token list report this effective expiry. So revoking a leaked minting token also ends every token made with it, including any a thief made. Replacing a minting token therefore means minting its tokens again. A token minted by an admin does not depend on that admin token.
+
+An example, for a group that keeps one document per member in `games/sheets`:
+
+| Who | Token | What it can do |
+| --- | --- | --- |
+| A member's page | `write:games/sheets/alice` | Read and save that one document |
+| The organiser's page | `write:games/sheets` and `mint:games/sheets` | Change any document, create and delete documents, and make and revoke the members' tokens |
+| A script that reads | `read:games/sheets` | Read and back up the collection, change nothing |
+| The operator | `admin` | Everything, from the private network (section 8) |
+
+Scope a token to the collection it needs, not to a whole subtree, so that a collection added later under the same parent is not opened by it.
+
+**The first admin token** is created by a command run on the server itself, not through the API. Every token after that is minted over the API.
+
+## 4. Versions, history and conflicts
+
+- Every document path has a series of versions numbered 1, 2, 3 and so on. A put adds the next version. A delete adds a **tombstone** version (no content). Old versions are never changed or removed.
+- **Each version has an etag**: its number and a short random id made when it is written, for example `7-3fa9c2e1`. The etag, not the bare number, says which version a writer is working from. A number alone can come back with different content, after a crash that loses the newest commit or after the database is restored from an older backup; the random id makes the two tell apart, so a client holding a stale copy sees a conflict instead of silently overwriting.
+- **Reading** a document returns the newest version, unless it is a tombstone (404). `?version=N` returns an old one.
+- **Restoring one version.** The tool reads an old version and puts it back as a new version on top (`coffer restore-version <path> <version>`). The old versions stay.
+- **Each version records which token wrote it** and when, so history shows who changed what.
+- **Etags, not clock times, decide conflicts.** Clocks on phones and laptops drift.
+- **A put or delete must say which version it is based on.** It sends `If-Match: "<etag>"`. If the stored newest version's etag is not that one, Coffer answers 412 with the current version's number, etag, time and writer, and writes nothing. To create a document that does not exist (or whose newest version is a tombstone), the put sends `If-None-Match: *`. A put with neither header gets 428, and `If-Match: *` is refused (400): a writer always names the version it means. For a put, the document's state is judged only by this check: `If-Match` on a missing or deleted document gets 412 (with what is there now), and so does `If-None-Match: *` on a live one. A delete of a document that is missing or already deleted gets 404. The database enforces the check: the version number is part of the primary key, so of two saves racing to the same number one fails, and the loser gets 412.
+- **A write is on disk before it is answered.** Each write transaction turns `synchronous_commit` on for itself, so a server that normally lets the last moments of commits go in a crash does not lose a save it has confirmed.
+- **Dropping a collection sets a mark on the collection and writes nothing else.** While a collection is dropped, every read and write of it and of its documents answers 404 `collection_dropped`. Its history stays untouched, and a backup with history still includes it.
+- **Bringing a collection back.** An admin undrops it, which clears the mark. Every document is exactly as it was, with the same versions and etags. A document that was deleted before the drop stays deleted. Because a dropped collection keeps its path reserved (section 2), nothing can have taken its place.
+- **Order between concurrent calls.** A document write reads its collection's row with a shared lock and checks the dropped mark on the row that read returned; a drop or undrop takes the row exclusively. So a write cannot slip into a collection that is being dropped. Creating a collection takes one advisory lock shared by all creations (a lock that needs no table privilege), so two creations cannot both pass the prefix check.
+- Real deletion of history happens only by an admin in SQL on the server.
+
+## 5. The HTTP API
+
+All paths start with `/v1`. Bodies are JSON. Errors are `{"error": "<code>", "message": "<text>"}`, with extra fields where noted. Every answer carries `Cache-Control: no-store`. The service sends no CORS headers: pages that use it are meant to be served from the same hostname (section 10).
+
+**A document is always written in the same shape**, in a read, a listing, a history and a backup file:
+
+```json
+{ "path": "games/sheets/alice", "version": 7, "etag": "7-3fa9c2e1",
+  "written_at": "2026-11-28T10:00:00Z", "writer": "Alice's sheet", "body": { } }
+```
+
+A tombstone has `"deleted": true` and no `body`. A listing and a history leave `body` out. A put sends the bare document as its body, and the answer is the same shape without `body`. The etag is also sent as the HTTP `ETag` header, but clients read it from the JSON, because a proxy in front may rewrite the header. For the same reason `If-Match` accepts the etag with or without quotes and with a `W/` prefix.
+
+| Call | Needs | What it does |
+| --- | --- | --- |
+| `GET /v1/health` | nothing | Answers 200 when the service and database are up |
+| `GET /v1/whoami` | any token | The token's label, scopes and expiry, so a page knows whether to offer saving |
+| `GET /v1/docs/<document path>` | read | The newest version. `?version=N` for an old one (a tombstone version answers 200 with `deleted`) |
+| `PUT /v1/docs/<document path>` | write | Adds a version (section 4) |
+| `DELETE /v1/docs/<document path>` | write | Adds a tombstone (needs `If-Match`) |
+| `GET /v1/docs/<collection path>` | read on the collection | `{"collection": "...", "documents": [...]}` without bodies. `?expand=1` includes each body. `?deleted=1` also lists documents whose newest version is a tombstone |
+| `GET /v1/history/<document path>` | read | `{"path": "...", "versions": [...]}`: every version without its body |
+| `GET /v1/backup?path=<p>&path=<q>` | read on every path | A backup file of the collections at or below each path (section 6). `&history=1` adds every version and needs admin |
+| `POST /v1/restore` | write on every document; admin to create collections | Loads a backup file (section 6). Options: `dry_run=1`, `skip_existing=1`, `no_create=1`, `force=1` |
+| `GET /v1/collections` | admin | Lists collections, including dropped ones |
+| `POST /v1/collections` | admin | Creates one, body `{"path": "games/sheets"}`; refuses a path that is a prefix of an existing one, has one as its prefix, or equals one, dropped ones included (409) |
+| `DELETE /v1/collections/<path>` | admin | Drops a collection |
+| `POST /v1/collections/<path>/undrop` | admin | Brings a dropped collection back (section 4) |
+| `POST /v1/tokens` | admin, or `mint` (section 3) | Mints a token, body `{"label": "...", "scopes": [...], "expires": "..."}`, returns the secret once |
+| `GET /v1/tokens` | admin, or `mint` | Lists tokens without secrets, with scopes, expiry and revoked state (a `mint` token sees only its own) |
+| `DELETE /v1/tokens/<id>` | admin, or `mint` | Revokes a token (a `mint` token only its own) |
+
+`GET /v1/docs/<path>` decides what the path is from the collections: a collection's path lists it, a collection's path plus one segment is a document, and anything else is 404.
+
+**The order of checks is fixed**, so an answer never tells a caller more than its token allows:
+
+1. the route and method (404, 405);
+2. the path's syntax (400);
+3. the token (401);
+4. the scope, for a call whose scope follows from its address (403);
+5. the limits (411 when a body comes without `Content-Length`, 413, 429, 507);
+6. the body's syntax (400);
+7. the scope, for the two calls whose scope follows from the body, restore and mint (403);
+8. whether the collection exists and is not dropped, and for a read or a delete whether the document exists (404);
+9. the version check (428, then 412).
+
+A token without the scope for a path gets 403 whether or not anything is there, so it cannot find out which documents exist.
+
+**Error codes a client can act on.** 404 comes as `not_found` (never existed), `deleted` (the newest version is a tombstone; the answer carries its `version` and `etag`) or `collection_dropped`. 412 is `version_conflict` with the `current` version's number, etag, time, writer and whether it is a tombstone. 409 is a collection path that clashes with another. 400 is invalid JSON, a body that is not an object, a `\u0000`, or a bad path.
+
+**Limits, all settings.** They exist so that a leaked token cannot fill the server's disk: every write adds a row that the API can never remove.
+- A document is at most 256 KiB, also each document inside a restore file, and a restore file at most 16 MiB (413).
+- A token may make 30 writes a minute (puts, deletes and mints together, and each document a restore would write), counted in memory; more get 429 with `Retry-After`, and a restore that would pass the limit is refused whole. Admin tokens are exempt.
+- When the database is larger than a set size (1 GiB by default, checked at most once a minute), every call that adds a row (a put, a delete, a restore, a mint, creating a collection) gets 507 until an admin makes room. Reads keep working, and so do the calls that add no row: revoking a token, dropping and undropping a collection. Making room is: revoke the token that caused it, delete its rows in SQL, and rewrite the table (`VACUUM FULL`), because Postgres does not give space back to the disk on a delete alone.
+
+## 6. Backup and restore of collections
+
+**The backup file** is one JSON file:
+
+```json
+{
+  "format": "coffer-backup/1",
+  "made_at": "2026-11-28T10:00:00Z",
+  "collections": [
+    { "path": "games/sheets",
+      "documents": [ { "path": "games/sheets/alice", "version": 7, "etag": "7-3fa9c2e1",
+                       "written_at": "2026-11-28T09:55:00Z", "writer": "Alice's sheet", "body": { } } ] }
+  ]
+}
+```
+
+Each document is in the shape of section 5. With `history=1` each document carries a `versions` list instead, every version in that same shape (a tombstone with its mark); and each collection carries `dropped_at` when it is dropped. A backup larger than 16 MiB is refused with a message that says to back up fewer paths at a time.
+
+**Backup** needs `read` on every path it names (and `admin` when it includes history). A path may be one collection or a subtree such as `games`, which backs up every collection below it. Tombstoned documents and dropped collections are left out unless history is included.
+
+**Restore** is all or nothing: one database transaction. It never deletes anything, and it leaves alone every document the file does not name.
+
+*A backup without history (the default).* The etag in the file says which version the file's content came from. Coffer has that version in its history, so a restore can tell three cases apart: a file nobody edited while the store moved on, a file edited from the store's newest version, and a file edited from a version the store has since replaced. Only the last is a conflict.
+
+| The store has | The file's document | Result |
+| --- | --- | --- |
+| No such collection | any | The collection is created, which needs `admin`. With `no_create` the restore stops instead. A dropped collection is never restored into: the restore stops |
+| No such document, and never had | any | Created |
+| The same content as its newest version | any | Unchanged |
+| Other content | The same content as the version its etag names: nobody edited the file, and the store has moved on (or deleted the document) | **The store is newer.** Left alone, and reported |
+| Other content | Edited, and its etag names the store's newest version | A new version on top |
+| Other content, or a deleted document | Edited, and its etag names an older version; or its etag names no version of this store; or it has no etag | **A conflict. The whole restore stops and writes nothing**, with a report that names each such document |
+
+`skip_existing` leaves every existing document alone and counts none of them as a conflict. `force` writes the file's content on top of a conflicting document; the version it covers stays in history. A restore needs `write` on every document it touches.
+
+*A backup with history (needs `admin`).* A backup with history is always available as a read-only copy. Loading one is specified here and not built yet (section 12); these are its rules:
+- A document that does not exist in the target is created with all its versions, keeping their numbers, etags, times and writers' labels. The tokens that wrote them need not exist in the target, so the label is kept as plain text.
+- A document whose target history is the beginning of the backup's (the same etag at every version number up to the target's newest) gets the missing newer versions appended. If the backup's history is instead the beginning of the target's, the backup is older and there is nothing to do for that document.
+- **Any other document, whose history differs from the backup's, is a conflict, and the whole restore stops** with a report that names each document and the first version where the two histories differ. Nothing is merged and nothing is written. The operator then decides what to do. The ways out are: take a fresh backup, reconcile the documents offline and restore the result without history; or, when the old history really is to be replaced, an admin removes it in SQL on the server and the backup is restored into the empty path. Dropping the collection does not help, because a drop keeps history.
+
+The answer is a report: collections created, documents created, updated, unchanged, skipped and in conflict. `dry_run` produces the same report and writes nothing.
+
+**Uses.** Loading a first set of documents; taking a snapshot of a collection into a git repository; moving a dataset to another Coffer; and a full copy, with history, for safekeeping alongside the database's own backups.
+
+**Directory form, for a git repository.** The command line tool can also write one file per document, mirroring the path (the document `games/sheets/alice` becomes a file of that name with `.json` added), holding only the document body, plus one index file at the top of the folder (named `coffer-backup`, with `.json` added) that records each document's version and etag. Git then shows clean diffs. Restoring from the folder follows the table above, taking each etag from the index; a file the index does not name counts as having no etag, so it can create a document but never overwrite one without `--force`. Backing up into a folder that already holds a snapshot updates the index for the paths backed up this time and keeps its other entries, and removes the file of a document that is gone from the store only when the document lies under one of those paths and the old index names the file. This form carries no history.
+
+## 7. The database
+
+One Postgres database. The service connects as a dedicated login.
+
+- `collections`: `path` (primary key), `created_at`, `dropped_at`.
+- `tokens`: `id`, `token_hash` (unique), `label`, `scopes` (text array), `minted_by` (a token id, empty for the first admin token), `created_at`, `expires_at`, `revoked_at`.
+- `versions`: `path`, `version` (together the primary key), `write_id` (the random part of the etag), `body` (jsonb, empty for a tombstone), `kind` (`put` or `delete`), `written_at`, `token_id` (empty for a version loaded from a backup), `writer` (the token's label, kept as text so history survives a revoked token or a restore elsewhere).
+
+**The service's login can add rows and can change two columns, nothing more.** It gets `SELECT` and `INSERT` on the three tables, `UPDATE` on `tokens.revoked_at` only and on `collections.dropped_at` only, and no `DELETE` anywhere. So even a bug or a stolen token cannot rewrite history or widen a token's scopes. The newest version of a path is the row with the highest `version`. The repository carries these grants as a SQL file that takes the login's name; the migrations are run by the database's owner, not by the service's login, and the tests run the service as a login that holds exactly these grants. A deployment must not put the login in a group or role that holds wider rights on these tables.
+
+## 8. Running it: settings, two instances, a public deployment
+
+**What the service needs.** Python 3.9 or later with `psycopg`, a Postgres database prepared with the migrations and the grants of section 7, and a settings file. The settings are JSON, and an unknown key is refused: the connection string (without a password; the password comes from the login's own password file), the listen address and port, whether this instance serves admin, and the limits of section 5. It is one program with the standard library's HTTP server and no web framework.
+
+**The first admin token** is made by a command run on the server, against the database, not through the API (section 3).
+
+**Admin power can be kept on a private network: run the same program twice.** An instance has a setting that says whether it serves admin.
+- The *public instance* does not: it refuses any token with the `admin` scope (403 `admin_not_served`). Nothing else differs. Every call that needs admin (collections, a restore that creates a collection or loads history, a backup with history) then answers 403 there to any token, and everything a `mint`, `write` or `read` token may do works.
+- The *admin instance* serves everything and listens only on a private address.
+
+So an admin token that leaks is useless from the internet. Two instances rather than one program with two sockets, because the public one must be able to start when the private network's address is not up, and because a request's instance is then a fact of the process, not something read from the request. A local trial runs one instance that serves admin. The write limit of section 5 is counted in each instance separately.
+
+**In front of a public instance** put a reverse proxy that ends TLS, limits how long a request's headers and body may take, and caps the request body (a little above the document limit on the document calls, and the restore limit on the restore call). Back the database up. The service logs one line per request (method, route, status, the token's id and label, duration) and never a token, a document's body or a connection string.
+
+## 9. The command line tool
+
+**The command line tool.** A single standard-library Python script, `coffer`. It reads the address and a token from `~/.config/coffer/config` or the environment (`COFFER_URL`, `COFFER_TOKEN`), and never prints the token. Admin commands are pointed at the admin instance (section 8).
+
+```text
+coffer collections create games/sheets
+coffer collections drop games/sheets      coffer collections undrop games/sheets
+coffer tokens mint --label "Alice's sheet" --scope write:games/sheets/alice
+coffer tokens ls               coffer tokens revoke <id>
+coffer ls games/sheets    coffer get <path> [--meta]
+coffer put <path> file.json (--if-match <etag> | --create | --force)
+coffer rm <path> --if-match <etag>
+coffer history <path>          coffer restore-version <path> <version>
+coffer backup games/sheets [more paths] -o backup.json [--history]
+coffer backup games --dir ./snapshot
+coffer restore backup.json [--dry-run] [--skip-existing] [--no-create] [--force]
+coffer restore --dir ./snapshot
+```
+
+- **`coffer put` never guesses the version.** It needs `--if-match` with the etag the content was edited from (`coffer get --meta` prints it), `--create` for a new document, or `--force` to write on top of whatever is there (it reads the current etag and sends that). Otherwise a person or an agent who read a document, edited it for some minutes and put it back would silently cover a save made in between.
+- `restore-version` puts one document's older version back as a new version. `restore` loads a whole backup file.
+
+**Existing tools, and why this is not one of them.** There is no standard for a store with path-scoped tokens, so each of these covers only part of it:
+- **curl, `xh`, httpie:** enough for get, put and delete against this API. The tool above is a thin layer over the same calls.
+- **Bruno, Insomnia, Postman:** desktop clients for trying the calls.
+- **CouchDB** is the closest existing product: a document store over HTTP with revisions and a web page. It has no path-scoped tokens and no history that nobody can rewrite, and it is another service to run.
+- **PostgREST** turns tables into a REST API with no code, but its token and conflict rules would still need custom work here.
+
+The standards followed are plain HTTP ones: `ETag` with `If-Match` and `If-None-Match` for conflicts (RFC 9110, section 13, except that a weak etag is accepted in `If-Match`, section 5), and the `Authorization: Bearer` header (RFC 6750).
+
+## 10. Advice for pages that use Coffer
+
+Coffer is often used from a static web page that is served next to it. What follows is advice for such a page, not part of the service.
+
+- **Serve the page from the same hostname as the API.** The service sends no CORS headers, so a page elsewhere cannot call it from a browser.
+- **Pass a token to a page in the address's fragment** (the part after `#`), which a browser never sends to a server or its logs. Keep it in the browser's local storage and take it out of the address bar, so copying the address does not copy the token. A cookie would be sent with every request, including those for static files.
+- **Never turn a document's content into markup.** Pages on one hostname share one browser storage, so a script that ran in any of them could read every token kept there, and whoever may write a document can put any text in it. Put text from a document or a token's label on the page only as text or as a field's value, and serve the pages with a content security policy that lets them run only their own script and talk only to their own hostname.
+- **Keep the etag and the content the page loaded** (its base). Send the etag in `If-Match` when saving, and on a 412 show the user what changed instead of overwriting. Compare documents as values, not as text: Coffer does not keep key order (section 2).
+- **Keep the keys the page does not know** when it saves a document, so an older copy of the page does not drop fields a newer one added.
+- **Read the etag from the JSON**, not from the `ETag` header, which a proxy may rewrite (section 5).
+
+## 11. What it does not do
+
+- No point-in-time recovery beyond the history table and the database's own backups.
+- No live syncing between clients and no push notifications.
+- No checks on what is inside a document.
+- No password sign-in and no accounts: a token is the only credential.
+- No hard delete over the API. Removing history is done by an admin in SQL.
+
+## 12. Build order and what is built
+
+Each step is one pull request. This list is kept true as steps land.
+
+1. **Skeleton and tokens** (not built): settings, the server, the database tables with their grants, the migration runner, the test harness with its throwaway database, `GET /v1/health`, the first admin token command, token checking, `GET /v1/whoami`, and the scope rules of section 3.
+2. **Collections and documents** (not built): creating, dropping and undropping collections; get, put, delete, listing and history of documents; etags and the version check with its race; the fixed order of checks, the error codes and the limits of section 5.
+3. **Minting and instances** (not built): minting, listing and revoking tokens with the `mint` rules and the minter rule; the public and the admin instance.
+4. **Backup, restore and the tool** (not built): backup with and without history, restore without history, and the `coffer` command line tool with `restore-version` and the directory form.
+5. **Loading a backup with history** (not built, and not scheduled: section 6 has its rules).

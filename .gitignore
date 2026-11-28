@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
+.claude/worktrees/
+# Local settings and anything that could hold a token or a connection string.
+*.local.json
+.env

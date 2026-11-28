@@ -144,10 +144,16 @@ def check(conn, secret: str) -> "Token | Refused":
     return judge(chain, rows[0][6])
 
 
+def _breaks_a_line(ch: str) -> bool:
+    """A control character (C0, DEL or C1), or the line or paragraph separator: none belongs in a log line."""
+    code = ord(ch)
+    return code < 0x20 or 0x7f <= code < 0xa0 or ch in "\u2028\u2029"
+
+
 def valid_label(label: str) -> bool:
-    """1 to 200 characters, no spaces around it, no control characters."""
+    """1 to 200 characters, no spaces around it, no control characters, no line or paragraph separator."""
     return (isinstance(label, str) and 1 <= len(label) <= MAX_LABEL and label.strip() == label
-            and not any(ord(ch) < 0x20 or 0x7f <= ord(ch) < 0xa0 for ch in label))
+            and not any(_breaks_a_line(ch) for ch in label))
 
 
 def create(conn, label: str, scopes: List[str], expires_at: Optional[datetime] = None,
@@ -158,7 +164,8 @@ def create(conn, label: str, scopes: List[str], expires_at: Optional[datetime] =
     it does not check who may mint what (§3, the mint rules belong to the API that mints).
     """
     if not valid_label(label):
-        raise ValueError(f"a label has 1 to {MAX_LABEL} characters, no spaces around it and no control characters")
+        raise ValueError(f"a label has 1 to {MAX_LABEL} characters, no spaces around it and no control characters "
+                         "or line separators")
     if not scopes or not all(scope_rules.valid_scope(s) for s in scopes):
         raise ValueError("every scope must be admin, or read:, write: or mint: followed by a valid path")
     token_id, secret = new_id(), new_secret()

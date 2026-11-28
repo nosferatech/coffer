@@ -34,8 +34,8 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--label", required=True, help="a name for the token, shown in logs and in history")
     args = parser.parse_args(argv)
     if not tokens.valid_label(args.label):
-        print(f"admin_token: a label has 1 to {tokens.MAX_LABEL} characters, no spaces around it and no control "
-              "characters", file=sys.stderr)
+        print(f"admin_token: a label has 1 to {tokens.MAX_LABEL} characters, no spaces around it, no control "
+              "characters and no line separators", file=sys.stderr)
         return 2
     try:
         settings = load(args.settings)

@@ -125,7 +125,7 @@ class StoredTokenTest(DbTestCase):
         self.assertNotIn(secret[len("coffer_"):], stored[1])
         self.assertNotIn(secret[len("coffer_"):len("coffer_") + 12], stored[1])
 
-    def test_check_finds_a_stored_token_and_judges_it_at_the_database_time(self):
+    def test_check_finds_a_stored_token_by_its_hash_and_judges_it(self):
         import psycopg
         good_id, good = self.make_token(["read:games"], expires_in=DAY)
         _, old = self.make_token(["read:games"], expires_in=-DAY)
@@ -138,7 +138,10 @@ class StoredTokenTest(DbTestCase):
 
     def test_create_refuses_bad_labels_and_scopes(self):
         for label, scopes in (("", ["admin"]), (" padded", ["admin"]), ("x" * 201, ["admin"]),
-                              ("line\nbreak", ["admin"]), ("ok", []), ("ok", ["read:Games"]), ("ok", ["root"])):
+                              ("line\nbreak", ["admin"]), ("del\x7f", ["admin"]),
+                              ("next\x85line", ["admin"]), ("csi\x9b", ["admin"]),    # C1 control characters
+                              ("line\u2028separator", ["admin"]), ("para\u2029separator", ["admin"]),
+                              ("ok", []), ("ok", ["read:Games"]), ("ok", ["root"])):
             with self.subTest(label=label, scopes=scopes):
                 with self.assertRaises(ValueError):
                     self.make_token(scopes, label)

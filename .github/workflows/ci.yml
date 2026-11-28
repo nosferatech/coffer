@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # A newer push cancels the older run of a pull request, but every run on main completes.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+jobs:
+  # What runs is decided by the two scripts in ci/, not here, so that a change to the checks is an ordinary change
+  # to the repository and this file rarely needs editing.
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest and the newest Python the service supports.
+        python: ["3.9", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Set up
+        run: bash ci/setup.sh
+      - name: Check
+        run: bash ci/check.sh
+
+  # The one status check to require on main. It has no path filter, runs on every pull request, and succeeds only
+  # when every job in `needs` succeeded. Do not rename this job.
+  check:
+    needs: [test]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to succeed
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+        run: |
+          echo "test: $TEST_RESULT"
+          test "$TEST_RESULT" = success

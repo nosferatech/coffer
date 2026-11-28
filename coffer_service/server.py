@@ -16,7 +16,8 @@ What it promises:
   arrived, and a client still sending a body then may lose that answer to a reset.
 - A client that resets the connection while sending its request costs one ordinary log line (status `reset`).
 - One log line per request: method, route, status, the token's id and label, duration (§8). Never a token, a
-  body or a connection string.
+  body or a connection string. The line is written before the answer is sent, so a client that has its answer
+  knows the line is in the log (the duration does not include sending the answer).
 - SIGTERM (or SIGINT) stops it gracefully: it stops accepting, lets the requests it has accepted finish (for up to
   GRACE seconds), closes the database pool and exits 0.
 """
@@ -114,7 +115,8 @@ class Handler(BaseHTTPRequestHandler):
         self.reader = DeadlineReader(self.connection, time.monotonic() + self.server.request_deadline,
                                      self.server.read_timeout)
         self.rfile = io.BufferedReader(self.reader)
-        self.command, self.request_version, self.answered = None, "HTTP/1.0", False
+        # What the standard library reads from the request line, for an answer sent before that line has come.
+        self.command, self.requestline, self.request_version, self.answered = None, "", "HTTP/1.0", False
 
     def handle(self) -> None:
         started = time.monotonic()
@@ -133,8 +135,8 @@ class Handler(BaseHTTPRequestHandler):
         started = time.monotonic()
         path, _, query = self.path.partition("?")
         response, trace = self.server.app.handle(Request(self.command, path, query, self.headers))
+        log_line(self.command, trace, response.status, started)     # before the answer: see the module's promises
         self._send(response)
-        log_line(self.command, trace, response.status, started)
 
     def send_error(self, code: int, message: Optional[str] = None, explain: Optional[str] = None) -> None:
         """The standard library calls this for a request it cannot parse (a bad request line, headers too long, an
@@ -148,8 +150,8 @@ class Handler(BaseHTTPRequestHandler):
         text = ("the request did not arrive in time" if code == HTTPStatus.REQUEST_TIMEOUT
                 else "the request could not be read")
         self.close_connection = True
-        self._send(Response(code, {"error": name, "message": text}))
         log_line(None, Trace(), code, started)
+        self._send(Response(code, {"error": name, "message": text}))
 
     def _send(self, response: Response) -> None:
         body = encode(response)
@@ -215,7 +217,7 @@ class Server(HTTPServer):
 
     def refuse(self, request: Any) -> None:
         """Answer 503 `busy` on the accepting thread, without waiting for anything the client sends."""
-        started = time.monotonic()
+        log_line(None, Trace(), 503, time.monotonic())
         body = encode(BUSY)
         lines = ["HTTP/1.0 503 Service Unavailable", "Content-Type: application/json",
                  f"Content-Length: {len(body)}", "Cache-Control: no-store", "Retry-After: 1", "Connection: close"]
@@ -225,7 +227,6 @@ class Server(HTTPServer):
         except OSError:
             pass
         self.close(request, wait=0.0)
-        log_line(None, Trace(), 503, started)
 
     def close(self, request: Any, wait: float) -> None:
         """Stop sending, read away what the client still sends (for up to `wait` seconds), and close. Closing with

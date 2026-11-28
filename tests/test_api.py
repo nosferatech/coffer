@@ -384,6 +384,15 @@ class RequestDeadlineTest(ServiceTestCase):
         self.assertIn(b'"error":"request_timeout"', answer)
 
 
+    def test_a_request_first_read_after_its_deadline_is_answered_408(self):
+        # The deadline counts from the connection. Here it is over before the first byte is read, so even a whole
+        # request is refused; this is the one case the per-read bound (never longer than the time left) cannot
+        # cover, since no read may be given a time below zero.
+        self.server.request_deadline = 0.0
+        answer = raw_request(self.port, b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        self.assertTrue(answer.startswith(b"HTTP/1.0 408 "), answer[:60])
+
+
 class ResetTest(ServiceTestCase):
     max_connections = 1
 

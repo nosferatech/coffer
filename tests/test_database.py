@@ -63,6 +63,14 @@ class MigrateTest(EmptyDatabase):
             "order by a.attnum"), [("path",), ("version",)])
         self.assertEqual(self.as_owner("select count(*) from pg_class where relkind = 'S'"), [(0,)])
 
+    def test_the_tables_go_in_public_even_when_the_owner_has_a_schema_of_its_own(self):
+        # migrate.py: "Coffer's tables are in the schema public". The default search_path ("$user", public) would
+        # otherwise put them in the owner's own schema.
+        self.cluster.sql(self.dbname, f"create schema {OWNER} authorization {OWNER}")
+        migrate.migrate(self.owner_dsn)
+        self.assertEqual(self.as_owner("select to_regclass('public.tokens') is not null, "
+                                       f"to_regclass('{OWNER}.tokens') is null"), [(True, True)])
+
     def test_a_second_run_applies_nothing_and_keeps_the_rows(self):
         migrate.migrate(self.owner_dsn)
         self.as_owner("insert into collections (path) values ('games')")
@@ -389,6 +397,22 @@ class GrantsRefuseTest(DbTestCase):
         self.cluster.sql(self.dbname, f"create schema {login}")
         self.addCleanup(self.cluster.sql, self.dbname, f"drop schema {login} cascade")
         self.assertRefused(self.owner_dsn, login, "a schema named like it")
+
+    def test_the_owner_of_the_check_function_is_refused(self):
+        login = self.role()
+        self.cluster.sql(self.dbname, f"alter function public.coffer_login_problems(name) owner to {login}")
+        self.addCleanup(self.cluster.sql, self.dbname,
+                        f"alter function public.coffer_login_problems(name) owner to {OWNER}")
+        self.assertRefused(self.super_dsn, login, "owns the function coffer_login_problems")
+
+    def test_the_check_reports_a_right_the_login_lacks(self):
+        # The service checks itself at start (design.md §8); a login missing a right of §7 cannot work either.
+        self.as_owner(f"revoke select on tokens from {SERVICE}")
+        self.as_owner(f"revoke update (revoked_at) on tokens from {SERVICE}")
+        problems = [r[0] for r in self.as_owner("select public.coffer_login_problems(%s)", (SERVICE,))]
+        self.assertEqual(problems, ["it lacks SELECT on tokens", "it lacks UPDATE on tokens.revoked_at"])
+        migrate.grant(self.owner_dsn, SERVICE)
+        self.assertEqual(self.as_owner("select public.coffer_login_problems(%s)", (SERVICE,)), [])
 
     def test_a_login_that_can_create_roles_is_refused(self):
         login = self.role("login createrole")

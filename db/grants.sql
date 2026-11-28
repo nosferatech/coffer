@@ -13,21 +13,39 @@ begin;
 
 select set_config('coffer.grants_login', :'login', true);
 
--- Refuse a login that would keep wider rights whatever is granted here: a superuser, or the tables' owner.
+-- Refuse a login that could reach wider rights whatever is granted here. Ownership gives every right on what is
+-- owned (the database's owner owns the schema public through pg_database_owner, so it can drop the tables). A member
+-- of any role can SET ROLE to it even when it does not inherit its rights, so the login may be a member of none.
+-- A role that can create roles can grant itself memberships, and a superuser can do anything.
 do $$
 declare
   login text := current_setting('coffer.grants_login');
+  r pg_roles;
 begin
-  if not exists (select 1 from pg_roles where rolname = login) then
+  select * into r from pg_roles where rolname = login;
+  if not found then
     raise exception 'grants.sql: there is no role named %', login;
   end if;
-  if (select rolsuper from pg_roles where rolname = login) then
+  if r.rolsuper then
     raise exception 'grants.sql: % is a superuser; the service needs a login of its own without wider rights', login;
+  end if;
+  if r.rolcreaterole then
+    raise exception 'grants.sql: % can create roles; the service needs a login without CREATEROLE', login;
+  end if;
+  if exists (select 1 from pg_auth_members where member = r.oid) then
+    raise exception 'grants.sql: % is a member of another role (it could SET ROLE to it); the service needs a login '
+                    'that belongs to no role', login;
+  end if;
+  if pg_has_role(login, (select datdba from pg_database where datname = current_database()), 'MEMBER') then
+    raise exception 'grants.sql: % owns the database; the service needs a login of its own', login;
+  end if;
+  if pg_has_role(login, (select nspowner from pg_namespace where nspname = current_schema()), 'MEMBER') then
+    raise exception 'grants.sql: % owns the schema %; the service needs a login of its own', login, current_schema();
   end if;
   if exists (select 1 from pg_tables
              where schemaname = current_schema() and tablename in ('collections', 'tokens', 'versions')
-               and pg_has_role(login, tableowner, 'USAGE')) then
-    raise exception 'grants.sql: % owns the tables (or is a member of their owner); the service needs a login of its own', login;
+               and pg_has_role(login, tableowner, 'MEMBER')) then
+    raise exception 'grants.sql: % owns a table of Coffer; the service needs a login of its own', login;
   end if;
 end
 $$;

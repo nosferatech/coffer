@@ -247,26 +247,23 @@ class GrantsTest(DbTestCase):
             self.as_service("update tokens set scopes = '{admin}'")
         self.as_service("update tokens set revoked_at = null")
 
-    def test_the_grants_refuse_a_login_with_wider_rights(self):
-        # §7: "A deployment must not put the login in a group or role that holds wider rights on these tables."
-        self.cluster.sql("postgres", "create role t_wide_group nologin")
-        self.cluster.sql("postgres", "create role t_wide_login login")
-        self.addCleanup(self.cluster.sql, "postgres", "drop role t_wide_login")
-        self.addCleanup(self.cluster.sql, "postgres", "drop role t_wide_group")
-        self.addCleanup(self.as_owner, "revoke all on collections, tokens, versions from t_wide_login, t_wide_group")
-        migrate.grant(self.owner_dsn, "t_wide_login")                         # alone it is a legitimate login
-        self.as_owner("grant delete on versions to t_wide_group")
-        self.cluster.sql("postgres", "grant t_wide_group to t_wide_login")
-        with self.assertRaisesRegex(SqlError, "holds DELETE on versions"):
-            migrate.grant(self.owner_dsn, "t_wide_login")
-        self.as_owner("revoke delete on versions from t_wide_group")
-        self.as_owner("grant update (body) on versions to public")
-        self.addCleanup(self.as_owner, "revoke update (body) on versions from public")
-        with self.assertRaisesRegex(SqlError, "can update versions.body"):
-            migrate.grant(self.owner_dsn, "t_wide_login")
+    def test_the_grants_refuse_a_login_with_wider_rights_from_public(self):
+        # §7: the login holds exactly these rights; a right every role gets through PUBLIC counts too.
+        for grant, message in (("delete", "holds DELETE on versions"), ("truncate", "holds TRUNCATE on versions"),
+                               ("trigger", "holds TRIGGER on versions"),
+                               ("references", "holds REFERENCES on versions"),
+                               ("update (body)", "can update versions.body")):
+            with self.subTest(grant=grant):
+                self.as_owner(f"grant {grant} on versions to public")
+                try:
+                    with self.assertRaisesRegex(SqlError, message):
+                        migrate.grant(self.owner_dsn, SERVICE)
+                finally:
+                    self.as_owner(f"revoke {grant} on versions from public")
+                migrate.grant(self.owner_dsn, SERVICE)                    # without it, the same login passes
 
     def test_the_grants_refuse_a_superuser_the_owner_and_a_missing_login(self):
-        for login, message in (("postgres", "superuser"), (OWNER, "owns the tables"),
+        for login, message in (("postgres", "superuser"), (OWNER, "owns the database"),
                                ("no_such_role", "no role named")):
             with self.subTest(login=login):
                 with self.assertRaisesRegex(SqlError, message):
@@ -279,6 +276,70 @@ class GrantsTest(DbTestCase):
         with open(migrate.GRANTS, encoding="utf-8") as f:
             with self.assertRaises(SqlError):
                 run(self.owner_dsn, f.read())
+
+
+
+class GrantsRefuseTest(DbTestCase):
+    """§7: "A deployment must not put the login in a group or role that holds wider rights on these tables." The
+    grants refuse a login that could reach wider rights by any route: owning the tables, the database or the schema,
+    being a member of any role (with or without inheriting, since a member may SET ROLE), or creating roles."""
+
+    def role(self, options: str = "login") -> str:
+        name = "t_" + uuid.uuid4().hex[:10]
+        self.cluster.sql("postgres", f"create role {name} {options}")
+        self.addCleanup(self.cluster.sql, "postgres", f"drop role {name}")
+        self.addCleanup(self.cluster.sql, self.dbname,
+                        f"revoke all on collections, tokens, versions from {name}")
+        return name
+
+    def assertRefused(self, dsn: str, login: str, message: str) -> None:
+        with self.assertRaisesRegex(SqlError, message):
+            migrate.grant(dsn, login)
+        migrate.grant(dsn, SERVICE)            # a plain login is still accepted in the same database
+
+    def test_the_owner_of_the_database_is_refused(self):
+        # Through pg_database_owner it owns the schema public, so it could drop the tables, whoever made them.
+        login = self.role()
+        dbname = "d_" + uuid.uuid4().hex[:12]
+        self.cluster.sql("postgres", f"create database {dbname} owner {login}")
+        self.addCleanup(self.cluster.sql, "postgres", f"drop database {dbname} with (force)")
+        dsn = self.cluster.dsn(dbname, "postgres")
+        migrate.migrate(dsn)                   # a superuser ran the migrations, so the login owns no table
+        self.assertRefused(dsn, login, "owns the database")
+
+    def test_the_owner_of_the_schema_is_refused(self):
+        login = self.role()
+        self.cluster.sql(self.dbname, f"alter schema public owner to {login}")
+        self.addCleanup(self.cluster.sql, self.dbname, "alter schema public owner to pg_database_owner")
+        self.assertRefused(self.owner_dsn, login, "owns the schema")
+
+    def test_the_owner_of_a_table_is_refused(self):
+        login = self.role()
+        self.cluster.sql(self.dbname, f"alter table versions owner to {login}")
+        self.addCleanup(self.cluster.sql, self.dbname, f"alter table versions owner to {OWNER}")
+        self.assertRefused(self.super_dsn, login, "owns a table")
+
+    def test_a_member_of_the_owner_that_does_not_inherit_is_refused(self):
+        # It holds none of the owner's rights itself, but `set role coffer_owner` gives them all.
+        login = self.role()
+        self.cluster.sql("postgres", f"grant {OWNER} to {login} with inherit false")
+        self.assertRefused(self.owner_dsn, login, "is a member of")
+
+    def test_a_noinherit_member_of_a_group_holding_delete_is_refused(self):
+        group = self.role("nologin")
+        login = self.role("login noinherit")
+        self.as_owner(f"grant delete on versions to {group}")
+        self.cluster.sql("postgres", f"grant {group} to {login}")
+        self.assertRefused(self.owner_dsn, login, "is a member of")
+
+    def test_a_member_of_a_predefined_role_is_refused(self):
+        login = self.role()
+        self.cluster.sql("postgres", f"grant pg_write_all_data to {login}")
+        self.assertRefused(self.owner_dsn, login, "is a member of")
+
+    def test_a_login_that_can_create_roles_is_refused(self):
+        login = self.role("login createrole")
+        self.assertRefused(self.owner_dsn, login, "can create roles")
 
 
 if __name__ == "__main__":

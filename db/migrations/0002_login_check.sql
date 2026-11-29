@@ -64,6 +64,36 @@ begin
     return next format('there is a schema named like it (%s), which "$user" in a search_path would read', login);
   end if;
 
+  -- Objects in public that belong to another role than the owner of Coffer's tables or a superuser: one of them could
+  -- be picked by an unqualified name in SQL the owner runs (the check db/public_check.sql makes before the owner
+  -- runs anything; the service reports it here too).
+  declare
+    owner_oid oid := (select relowner from pg_class where oid = 'public.tokens'::regclass);
+    trusted oid[] := array(select oid from pg_roles where rolsuper or oid = owner_oid);
+    stray text;
+  begin
+    if (select datdba from pg_database where datname = current_database()) = any (trusted) then
+      trusted := trusted || 'pg_database_owner'::regrole::oid;
+    end if;
+    select string_agg(format('%s (owned by %s)', what, pg_get_userbyid(objowner)), ', ' order by what) into stray
+    from (
+      select 'function ' || p.oid::regprocedure::text as what, p.proowner as objowner
+        from pg_proc p where p.pronamespace = 'public'::regnamespace
+      union all
+      select 'relation ' || c.oid::regclass::text, c.relowner from pg_class c where c.relnamespace = 'public'::regnamespace
+      union all
+      select 'type ' || t.oid::regtype::text, t.typowner from pg_type t where t.typnamespace = 'public'::regnamespace
+      union all
+      select 'operator ' || o.oid::regoperator::text, o.oprowner
+        from pg_operator o where o.oprnamespace = 'public'::regnamespace
+    ) as objects
+    where not (objowner = any (trusted));
+    if stray is not null then
+      return next format('the schema public holds objects that belong to neither %s nor a superuser: %s',
+                         pg_get_userbyid(owner_oid), stray);
+    end if;
+  end;
+
   -- Rights on the three tables, exactly: SELECT and INSERT on each, UPDATE of tokens.revoked_at and
   -- collections.dropped_at, nothing else. These count rights granted to PUBLIC.
   foreach t in array array['collections', 'tokens', 'versions'] loop

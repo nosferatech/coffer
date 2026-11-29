@@ -9,6 +9,10 @@
 -- holds exactly these rights. It is one transaction: if the login could still reach wider rights by another route
 -- (public.coffer_login_problems lists them), it stops and changes nothing. Without the `login` variable it fails.
 
+-- First the check of the schema public (design.md §7): nothing below runs unless every object there belongs to the
+-- role running this or to a superuser, and no other role can create there.
+\ir public_check.sql
+
 begin;
 
 -- Names below are written in full; this keeps anything another role created out of the way while the owner runs it.
@@ -25,7 +29,7 @@ select set_config('coffer.grants_login', :'login', true);
 do $$
 declare
   login text := current_setting('coffer.grants_login');
-  problems text := (select string_agg(problem, '; ') from public.coffer_login_problems(login) as problem);
+  problems text := (select string_agg(problem, '; ') from public.coffer_login_problems(login::name) as problem);
 begin
   if problems is not null then
     raise exception 'grants.sql: % cannot be the service login: %', login, problems;

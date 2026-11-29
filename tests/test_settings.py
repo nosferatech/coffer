@@ -97,7 +97,10 @@ class SettingsTest(unittest.TestCase):
                          "postgresql://localhost/coffer?ssl%70assword=not-a-secret",
                          # libpq starts the next keyword right after a closing quote
                          "user='coffer'password=not-a-secret host=localhost",
-                         "user='coffer'sslpassword=not-a-secret host=localhost"):
+                         "user='coffer'sslpassword=not-a-secret host=localhost",
+                         # libpq has no fragment: what follows a # is still read
+                         "postgresql://localhost/coffer#?password=not-a-secret",
+                         "postgresql://localhost#coffer:not-a-secret@db.example.org/coffer"):
             with self.subTest(conninfo=conninfo):
                 with self.assertRaises(SettingsError) as caught:
                     parse(with_(database=conninfo))

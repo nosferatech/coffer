@@ -29,21 +29,27 @@ password file (`~/.pgpass`, or `passfile=` in the connection string), or use a l
 
 ## Preparing the database
 
-As a Postgres superuser, once:
+As a Postgres superuser, once, in this order:
 
 ```sql
 create role coffer_owner login;
-create role coffer login;          -- the service login
 create database coffer owner coffer_owner;
-```
-
-Then, connected to the new database, make sure nobody but its owner can create objects in the schema `public`.
-Postgres 15 and later do not grant this to `PUBLIC` in a new database, but a database created from an older template
-or restored from an older dump may still have it:
-
-```sql
+\c coffer
 revoke create on schema public from public;
+create role coffer login;          -- the service login, made last
 ```
+
+The order matters. Postgres 15 and later do not let `PUBLIC` create in the schema `public` of a new database, but a
+database made from an older template or restored from an older dump may still allow it, and a revoke does not remove
+an object made before it. A login that could create in `public`, even for a moment, could leave there a function
+that matches some later call better than the built-in one, and the owner's next migration would run it with the
+owner's rights. So the login is made only once nobody but the owner can create in `public`.
+
+The migrations and the grants check this before they run anything (design.md §7): they refuse, naming what they
+found, while the schema `public` holds an object that belongs to neither the role running them nor a superuser, or
+while another role can create there. Objects a superuser owns, such as an extension installed in `public`, are
+allowed. Run them as the database's owner: run as a superuser, they would refuse the objects the owner made, since
+a superuser running the owner's functions would give the owner a superuser's rights.
 
 When you run SQL by hand in this database as the owner or a superuser, give your session a safe `search_path` and
 write Coffer's names in full, so that no object another role could create is picked up by an unqualified name:
@@ -59,8 +65,8 @@ Then, as the owner, apply the migrations and the grants (again after every upgra
 python3 migrate.py "host=localhost dbname=coffer user=coffer_owner" --grant coffer
 ```
 
-`migrate.py` needs only the standard library and `psql` (from `$PSQL` or the `PATH`). Each migration runs in one
-transaction together with the row that records it, an applied migration that has changed since is refused, and the
+`migrate.py` needs only the standard library and `psql` (from `$PSQL` or the `PATH`). It checks the schema `public`
+first (above). Each migration runs in one transaction together with the row that records it, an applied migration that has changed since is refused, and the
 grants leave the login with exactly the rights of `db/grants.sql`, taking back anything else it held on the three
 tables and refusing a login that could reach more.
 

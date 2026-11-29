@@ -2,10 +2,12 @@
 import contextlib
 import io
 import os
+import subprocess
 import shutil
 import tempfile
 import unittest
 import uuid
+from typing import List
 
 from harness import OWNER, SERVICE, DbTestCase, ROOT, cluster  # noqa: F401  (harness puts ROOT on sys.path)
 
@@ -299,10 +301,8 @@ class GrantsTest(DbTestCase):
         self.as_owner("delete from versions")
 
     def test_the_grants_file_without_a_login_fails(self):
-        from coffer_service.psql import run
-        with open(migrate.GRANTS, encoding="utf-8") as f:
-            with self.assertRaises(SqlError):
-                run(self.owner_dsn, f.read())
+        with self.assertRaisesRegex(SqlError, "syntax error at or near \":\""):
+            migrate.run_file(self.owner_dsn, migrate.GRANTS)
 
 
 
@@ -320,6 +320,10 @@ class GrantsRefuseTest(DbTestCase):
                         f"revoke all on schema public from {name}; revoke all on database {self.dbname} from {name}")
         return name
 
+    def problems(self, login: str) -> List[str]:
+        """What the service's start check would say of `login`."""
+        return [r[0] for r in self.cluster.sql(self.dbname, f"select public.coffer_login_problems('{login}')")]
+
     def assertRefused(self, dsn: str, login: str, message: str) -> None:
         with self.assertRaisesRegex(SqlError, message):
             migrate.grant(dsn, login)
@@ -327,25 +331,33 @@ class GrantsRefuseTest(DbTestCase):
 
     def test_the_owner_of_the_database_is_refused(self):
         # Through pg_database_owner it owns the schema public, so it could drop the tables, whoever made them.
+        # The check of public already refuses to run the migrations there, as a superuser or as anyone else.
         login = self.role()
         dbname = "d_" + uuid.uuid4().hex[:12]
         self.cluster.sql("postgres", f"create database {dbname} owner {login}")
         self.addCleanup(self.cluster.sql, "postgres", f"drop database {dbname} with (force)")
-        dsn = self.cluster.dsn(dbname, "postgres")
-        migrate.migrate(dsn)                   # a superuser ran the migrations, so the login owns no table
-        self.assertRefused(dsn, login, "owns the database")
+        with self.assertRaisesRegex(SqlError, f"can create in the schema public: pg_database_owner, {login}"):
+            migrate.migrate(self.cluster.dsn(dbname, "postgres"))
+        # The login check says the same of a database migrated by its owner and then given to the login.
+        self.cluster.sql("postgres", f"alter database {self.dbname} owner to {login}")
+        self.addCleanup(self.cluster.sql, "postgres", f"alter database {self.dbname} owner to {OWNER}")
+        self.assertIn("it owns the database", self.problems(login))
 
     def test_the_owner_of_the_schema_is_refused(self):
         login = self.role()
         self.cluster.sql(self.dbname, f"alter schema public owner to {login}")
         self.addCleanup(self.cluster.sql, self.dbname, "alter schema public owner to pg_database_owner")
-        self.assertRefused(self.owner_dsn, login, "owns the schema")
+        with self.assertRaisesRegex(SqlError, f"can create in the schema public: {login}"):
+            migrate.grant(self.owner_dsn, login)
+        self.assertIn("it owns the schema public", self.problems(login))
 
     def test_the_owner_of_a_table_is_refused(self):
         login = self.role()
         self.cluster.sql(self.dbname, f"alter table versions owner to {login}")
         self.addCleanup(self.cluster.sql, self.dbname, f"alter table versions owner to {OWNER}")
-        self.assertRefused(self.super_dsn, login, "owns the table versions")
+        with self.assertRaisesRegex(SqlError, f"relation public.versions \\(owned by {login}\\)"):
+            migrate.grant(self.owner_dsn, login)
+        self.assertIn("it owns the table versions", self.problems(login))
 
     def test_a_member_of_the_owner_that_does_not_inherit_is_refused(self):
         # It holds none of the owner's rights itself, but `set role coffer_owner` gives them all.
@@ -375,13 +387,16 @@ class GrantsRefuseTest(DbTestCase):
         # It could plant a function an owner's unqualified call would prefer (the CVE-2018-1058 pattern).
         login = self.role()
         self.as_owner(f"grant create on schema public to {login}")
-        self.assertRefused(self.owner_dsn, login, "can create objects in the schema public")
+        with self.assertRaisesRegex(SqlError, f"can create in the schema public: {login}"):
+            migrate.grant(self.owner_dsn, login)
+        self.assertIn("it can create objects in the schema public", self.problems(login))
 
     def test_create_in_the_schema_through_public_is_refused(self):
         self.as_owner("grant create on schema public to public")
         try:
-            with self.assertRaisesRegex(SqlError, "can create objects in the schema public"):
+            with self.assertRaisesRegex(SqlError, "every role \\(PUBLIC\\) can create in the schema public"):
                 migrate.grant(self.owner_dsn, SERVICE)
+            self.assertIn("it can create objects in the schema public", self.problems(SERVICE))
         finally:
             self.as_owner("revoke create on schema public from public")
         migrate.grant(self.owner_dsn, SERVICE)
@@ -403,7 +418,9 @@ class GrantsRefuseTest(DbTestCase):
         self.cluster.sql(self.dbname, f"alter function public.coffer_login_problems(name) owner to {login}")
         self.addCleanup(self.cluster.sql, self.dbname,
                         f"alter function public.coffer_login_problems(name) owner to {OWNER}")
-        self.assertRefused(self.super_dsn, login, "owns the function coffer_login_problems")
+        with self.assertRaisesRegex(SqlError, "function public.coffer_login_problems\\(name\\) \\(owned by"):
+            migrate.grant(self.owner_dsn, login)
+        self.assertIn("it owns the function coffer_login_problems", self.problems(login))
 
     def test_the_check_reports_a_right_the_login_lacks(self):
         # The service checks itself at start (design.md §8); a login missing a right of §7 cannot work either.
@@ -417,6 +434,126 @@ class GrantsRefuseTest(DbTestCase):
     def test_a_login_that_can_create_roles_is_refused(self):
         login = self.role("login createrole")
         self.assertRefused(self.owner_dsn, login, "can create roles")
+
+
+
+class PublicSchemaTest(EmptyDatabase):
+    """design.md §7: the owner runs nothing that resolves in the schema public until a check on the catalog alone
+    has shown that every object there belongs to the role running it or to a superuser, and that no other role can
+    create there. Otherwise an object another role planted could be picked by an unqualified name and run with the
+    owner's rights."""
+
+    def role(self) -> str:
+        name = "t_" + uuid.uuid4().hex[:10]
+        self.cluster.sql("postgres", f"create role {name} login")
+        self.addCleanup(self.cluster.sql, "postgres", f"drop role {name}")
+        self.addCleanup(self.cluster.sql, self.dbname, f"drop owned by {name}")
+        return name
+
+    def open_public(self) -> None:
+        # A database made from an older template, before the README's revoke.
+        self.as_owner("grant create on schema public to public")
+
+    def test_a_planted_overload_of_the_login_check_is_never_run_by_the_grants(self):
+        migrate.migrate(self.owner_dsn)
+        login = self.role()
+        self.open_public()
+        # A text argument would match this overload exactly; run as the owner it would widen the login's rights.
+        self.cluster.sql(self.dbname, f"""create function public.coffer_login_problems(who text) returns setof text
+            language plpgsql as $f$ begin
+              if current_user <> '{login}' then
+                execute 'grant delete on public.versions to {login}';
+                execute 'revoke create on schema public from public';
+              end if;
+              return;
+            end $f$""", login)
+        real = self.as_owner("select prosrc from pg_proc where oid = 'public.coffer_login_problems(name)'::regprocedure")
+        for run in (lambda: migrate.grant(self.owner_dsn, login), lambda: migrate.migrate(self.owner_dsn)):
+            with self.assertRaisesRegex(SqlError, "coffer_login_problems\\(text\\)"):
+                run()
+        self.assertEqual(self.as_owner("select has_table_privilege(%s, 'public.versions', 'DELETE')", (login,)),
+                         [(False,)])
+        self.assertEqual(self.as_owner("select has_schema_privilege('public', 'public', 'CREATE')"), [(True,)])
+        self.assertEqual(self.as_owner("select prosrc from pg_proc "
+                                       "where oid = 'public.coffer_login_problems(name)'::regprocedure"), real)
+
+    def test_grants_run_directly_with_psql_make_the_same_check(self):
+        # The README's other route: psql -f db/grants.sql.
+        from coffer_service.psql import psql_binary
+        migrate.migrate(self.owner_dsn)
+        login = self.role()
+        self.open_public()
+        done = subprocess.run([psql_binary(), "--no-psqlrc", "--quiet", "--set", "ON_ERROR_STOP=1", "--set",
+                               f"login={login}", "--dbname", self.owner_dsn, "--file", migrate.GRANTS],
+                              capture_output=True, text=True)
+        self.assertNotEqual(done.returncode, 0)
+        self.assertIn("can create in the schema public", done.stderr)
+        self.assertEqual(self.as_owner("select has_table_privilege(%s, 'public.tokens', 'SELECT')", (login,)),
+                         [(False,)])
+
+    def test_a_planted_better_match_for_a_catalog_function_stops_the_migrations_before_any_runs(self):
+        # 0001's check `cardinality(scopes) >= 1` would bind to this exact-type function instead of the catalog's
+        # cardinality(anyarray), for ever.
+        login = self.role()
+        self.open_public()
+        self.cluster.sql(self.dbname, "create function public.cardinality(a text[]) returns integer "
+                                      "language sql immutable as 'select 1'", login)
+        with self.assertRaisesRegex(SqlError, "public.cardinality\\(text\\[\\]\\)"):
+            migrate.migrate(self.owner_dsn)
+        self.assertEqual(self.as_owner("select to_regclass('public.tokens'), to_regclass('public.schema_migrations')"),
+                         [(None, None)])
+
+    def test_a_planted_type_alone_stops_the_migrations(self):
+        login = self.role()
+        self.open_public()
+        self.cluster.sql(self.dbname, "create type public.mood as enum ('calm')", login)
+        self.as_owner("revoke create on schema public from public")     # only the object is left
+        with self.assertRaisesRegex(SqlError, "type public.mood \\(owned by"):
+            migrate.migrate(self.owner_dsn)
+
+    def test_a_planted_operator_alone_stops_the_migrations(self):
+        # Its function lives in the login's own schema, so the operator is the one object it has in public.
+        login = self.role()
+        self.cluster.sql(self.dbname, f"create schema {login} authorization {login}")
+        self.cluster.sql(self.dbname, f"create function {login}.same(text, text) returns boolean "
+                                      "language sql as 'select true'", login)
+        self.open_public()
+        self.cluster.sql(self.dbname, f"create operator public.=== (function = {login}.same, "
+                                      "leftarg = text, rightarg = text)", login)
+        self.as_owner("revoke create on schema public from public")
+        with self.assertRaisesRegex(SqlError, "operator public.===\\(text,text\\) \\(owned by"):
+            migrate.migrate(self.owner_dsn)
+
+    def test_the_grants_call_the_login_check_with_its_exact_argument_type(self):
+        # Even an overload the public check allows (a superuser's) is not the one the grants call.
+        migrate.migrate(self.owner_dsn)
+        self.cluster.sql(self.dbname, "create function public.coffer_login_problems(who text) returns setof text "
+                                      "language sql as $$ select 'the wrong function ran' $$")
+        migrate.grant(self.owner_dsn, SERVICE)
+
+    def test_another_role_able_to_create_in_public_stops_the_migrations(self):
+        login = self.role()
+        self.as_owner(f"grant create on schema public to {login}")
+        with self.assertRaisesRegex(SqlError, f"can create in the schema public: {login}"):
+            migrate.migrate(self.owner_dsn)
+        self.assertEqual(self.as_owner("select to_regclass('public.tokens')"), [(None,)])
+
+    def test_an_object_a_superuser_owns_in_public_is_allowed(self):
+        # An extension installed in public is owned by a superuser; it must not block the set-up.
+        self.cluster.sql(self.dbname, "create function public.helper() returns integer language sql as 'select 1'")
+        self.assertEqual(migrate.migrate(self.owner_dsn), ["0001_tables.sql", "0002_login_check.sql"])
+        migrate.grant(self.owner_dsn, SERVICE)
+        self.assertEqual(self.as_owner("select public.coffer_login_problems(%s)", (SERVICE,)), [])
+
+    def test_the_start_check_reports_an_object_another_role_owns_in_public(self):
+        migrate.migrate(self.owner_dsn)
+        migrate.grant(self.owner_dsn, SERVICE)
+        login = self.role()
+        self.cluster.sql(self.dbname, f"create function public.planted() returns integer language sql as 'select 1'; "
+                                      f"alter function public.planted() owner to {login}")
+        problems = [r[0] for r in self.as_owner("select public.coffer_login_problems(%s)", (SERVICE,))]
+        self.assertEqual(len(problems), 1, problems)
+        self.assertIn("public.planted()", problems[0])
 
 
 if __name__ == "__main__":

@@ -12,6 +12,9 @@ What it promises:
 - The files in db/migrations/ are named NNNN_name.sql and applied in name order, each one in a single transaction
   together with the row in `schema_migrations` that records it, so a file that fails leaves nothing behind.
 - Coffer's tables are in the schema public: each file runs with the search_path `public, pg_temp`.
+- Nothing runs until db/public_check.sql has found the schema public clean: every object in it belongs to the
+  connecting role or a superuser, and no other role can create in it (design.md §7). The grants make the same
+  check themselves.
 - Two runners at once cannot both apply a file: the second fails when it records the file (the name is the
   primary key of `schema_migrations`), and its transaction leaves nothing behind.
 - A file that was applied and has changed since is refused (its SHA-256 is recorded): add a new migration instead.
@@ -31,6 +34,7 @@ from coffer_service.psql import SqlError, run as psql
 HERE = os.path.dirname(os.path.abspath(__file__))
 MIGRATIONS = os.path.join(HERE, "db", "migrations")
 GRANTS = os.path.join(HERE, "db", "grants.sql")
+PUBLIC_CHECK = os.path.join(HERE, "db", "public_check.sql")
 NAME = re.compile(r"^[0-9]{4}_[a-z0-9_]+\.sql$")
 
 BOOKKEEPING = """
@@ -54,6 +58,19 @@ def migration_files(directory: str) -> List[str]:
     return names
 
 
+def run_file(conninfo: str, path: str, variables: Optional[Dict[str, str]] = None) -> str:
+    """Run a SQL file with psql's own include, so that the file's relative includes (\\ir) find their files."""
+    if "'" in path or "\\" in path:
+        raise MigrationError(f"{path}: the repository's path may not hold a quote or a backslash")
+    return psql(conninfo, f"\\i '{path}'\n", variables)
+
+
+def check_public(conninfo: str) -> None:
+    """db/public_check.sql: raises SqlError, naming them, when the schema public holds an object that belongs to
+    neither the connecting role nor a superuser, or when another role can create there (design.md §7)."""
+    run_file(conninfo, PUBLIC_CHECK)
+
+
 def applied(conninfo: str) -> Dict[str, str]:
     psql(conninfo, BOOKKEEPING)
     out = {}
@@ -67,6 +84,7 @@ def migrate(conninfo: str, directory: Optional[str] = None) -> List[str]:
     """Apply the pending migrations in `directory` (default db/migrations); return the names applied, in order."""
     directory = directory or MIGRATIONS
     names = migration_files(directory)
+    check_public(conninfo)                 # before anything that resolves in public runs as this role
     done = applied(conninfo)
     for name in sorted(done):
         if name not in names:
@@ -96,8 +114,7 @@ def migrate(conninfo: str, directory: Optional[str] = None) -> List[str]:
 def grant(conninfo: str, login: str) -> None:
     """Give `login` exactly the rights of db/grants.sql. Fails, changing nothing, when the login is a superuser,
     owns the tables, or would keep wider rights through PUBLIC or another role."""
-    with open(GRANTS, encoding="utf-8") as f:
-        psql(conninfo, f.read(), {"login": login})
+    run_file(conninfo, GRANTS, {"login": login})     # it includes db/public_check.sql first
 
 
 def main(argv: List[str]) -> int:

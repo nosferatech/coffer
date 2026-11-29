@@ -39,7 +39,13 @@ def holds_password(conninfo: str) -> bool:
 
 
 def refuse_password(conninfo: str) -> None:
-    """Raise PasswordInConnectionString when `conninfo` gives a password. The message never repeats the string."""
+    """Raise PasswordInConnectionString when `conninfo` gives a password, or is a URI holding `#` (libpq has no
+    fragment and reads on past it, while a URI parser stops there, so a `#` could hide a password from this check).
+    The message never repeats the string."""
+    if _URI.match(conninfo) and "#" in conninfo:
+        raise PasswordInConnectionString(
+            "a connection string in URI form may not hold '#': libpq would read what follows it, which this check "
+            "cannot see")
     if holds_password(conninfo):
         raise PasswordInConnectionString(
             "the connection string holds a password; remove it and put the password in the login's password "

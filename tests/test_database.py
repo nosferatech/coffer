@@ -812,24 +812,37 @@ class OwnObjectsTest(EmptyDatabase):
                          [("0001_tables.sql",), ("0002_login_check.sql",)])
 
     def test_an_uncommitted_plant_makes_the_run_wait_and_then_fail_clearly(self):
-        # The plain create waits on the plant's name; the runner's lock timeout ends the wait with a message.
+        # The plain create waits on the plant's name; the runner's lock timeout ends the wait with a message. The
+        # run is watched from a thread, so a runner that never gave up fails this test instead of hanging it.
+        import threading
         login = self.role()
         for prepared in (False, True):
             with self.subTest(prepared=prepared):
                 if prepared:
                     gid = self.prepared_plant(login)
+                    end_plant = lambda: self.cluster.sql(self.dbname, f"rollback prepared '{gid}'")  # noqa: E731
                 else:
-                    planter = self.open_plant(login)
-                real, migrate.LOCK_TIMEOUT = migrate.LOCK_TIMEOUT, "1s"
-                try:
-                    with self.assertRaisesRegex(migrate.MigrationError, "waited 1s for a lock"):
+                    end_plant = self.open_plant(login).rollback
+                outcome = []
+
+                def run():
+                    try:
                         migrate.migrate(self.owner_dsn)
+                        outcome.append(None)
+                    except Exception as e:       # handed to the test below
+                        outcome.append(e)
+                real, migrate.LOCK_TIMEOUT = migrate.LOCK_TIMEOUT, "1s"
+                runner = threading.Thread(target=run)
+                try:
+                    runner.start()
+                    runner.join(30)
+                    self.assertFalse(runner.is_alive(), "the runner did not give up waiting within 30 s")
                 finally:
+                    end_plant()
+                    runner.join(60)
                     migrate.LOCK_TIMEOUT = real
-                if prepared:
-                    self.cluster.sql(self.dbname, f"rollback prepared '{gid}'")
-                else:
-                    planter.rollback()
+                self.assertIsInstance(outcome[0], migrate.MigrationError)
+                self.assertIn("waited 1s for a lock", str(outcome[0]))
         self.assertEqual(migrate.migrate(self.owner_dsn), ["0001_tables.sql", "0002_login_check.sql"])
         self.assertNothingRanAsTheOwner(login)
 
@@ -884,6 +897,13 @@ class OwnObjectsTest(EmptyDatabase):
         with self.assertRaisesRegex(SqlError, "public.schema_migrations is not an ordinary table"):
             migrate.migrate(self.owner_dsn)
         self.cluster.sql(self.dbname, f"alter table public.schema_migrations owner to {OWNER}")
+        self.assertEqual(migrate.migrate(self.owner_dsn), [])
+        # Nor is a partitioned table, even the owner's, though it has no rule, trigger or child yet.
+        self.as_owner("alter table public.schema_migrations rename to kept; create table public.schema_migrations "
+                      "(name text, sha256 text, applied_at timestamptz) partition by range (name)")
+        with self.assertRaisesRegex(SqlError, "public.schema_migrations is not an ordinary table"):
+            migrate.migrate(self.owner_dsn)
+        self.as_owner("drop table public.schema_migrations; alter table public.kept rename to schema_migrations")
         self.assertEqual(migrate.migrate(self.owner_dsn), [])
         # A view, even one the owner made, is not the table.
         self.as_owner("alter table public.schema_migrations rename to kept; "

@@ -36,6 +36,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, List, Optional
 
 from .app import App, Request, Response, Trace
+from .errors import ApiError
+from .store import dumps
 from .settings import Settings, SettingsError, load
 
 log = logging.getLogger("coffer")
@@ -56,7 +58,9 @@ def log_line(method: Optional[str], trace: Trace, status: "int | str", started: 
 
 
 def encode(response: Response) -> bytes:
-    return json.dumps(response.body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    if response.raw is not None:
+        return response.raw
+    return dumps(response.body).encode("utf-8")
 
 
 def read_away(sock: socket.socket, max_bytes: int, seconds: float) -> None:
@@ -134,9 +138,22 @@ class Handler(BaseHTTPRequestHandler):
     def _serve(self) -> None:
         started = time.monotonic()
         path, _, query = self.path.partition("?")
-        response, trace = self.server.app.handle(Request(self.command, path, query, self.headers))
+        response, trace = self.server.app.handle(Request(self.command, path, query, self.headers, self.read_body))
         log_line(self.command, trace, response.status, started)     # before the answer: see the module's promises
         self._send(response)
+
+    def read_body(self, n: int) -> bytes:
+        """Exactly `n` bytes of the request's body, within the request's deadline: 408 when they do not arrive in
+        time, 400 when the client stops sending before `n`."""
+        try:
+            data = self.rfile.read(n)
+        except socket.timeout:
+            raise ApiError(408, "request_timeout", "the request did not arrive in time") from None
+        except OSError:
+            raise ApiError(400, "bad_request", "the body could not be read") from None
+        if len(data) < n:
+            raise ApiError(400, "bad_request", "the body ended before its Content-Length")
+        return data
 
     def send_error(self, code: int, message: Optional[str] = None, explain: Optional[str] = None) -> None:
         """The standard library calls this for a request it cannot parse (a bad request line, headers too long, an
@@ -258,11 +275,25 @@ class Server(HTTPServer):
 
 def prepare_session(conn: Any) -> None:
     """Every pooled connection reads Coffer's tables from the schema public only (pg_temp last, so a temporary table
-    cannot stand in for one, and no schema named like the login is searched), ends a statement that runs too long,
-    and ends a transaction left open."""
+    cannot stand in for one, and no schema named like the login is searched), talks UTF-8, ends a statement that
+    runs too long, and ends a transaction left open."""
     conn.execute("set search_path = public, pg_temp")
+    conn.execute("set client_encoding = 'UTF8'")
     conn.execute("set statement_timeout = '10s'")
     conn.execute("set idle_in_transaction_session_timeout = '15s'")
+
+
+NEEDS_UTF8 = ("the database's encoding is {}; Coffer needs UTF8 (design.md section 8). Create the database with "
+              "encoding 'UTF8', for example: create database coffer owner coffer_owner encoding 'UTF8' locale 'C' "
+              "template template0")
+
+
+def encoding_problem(conn: Any) -> Optional[str]:
+    """Why the database's encoding will not do, or None when it is UTF8 (§8). In another encoding a document holding
+    a character outside it cannot be stored, and in SQL_ASCII text comes back as bytes."""
+    encoding = conn.execute("select pg_encoding_to_char(encoding) from pg_database "
+                            "where datname = current_database()").fetchone()[0]
+    return None if encoding == "UTF8" else NEEDS_UTF8.format(encoding)
 
 
 def login_problems(conn: Any) -> List[str]:
@@ -317,12 +348,18 @@ def main(argv: List[str]) -> int:
     import psycopg
     try:
         with server.app.pool.connection(timeout=START_WAIT) as conn:
-            problems = login_problems(conn)
+            wrong_encoding = encoding_problem(conn)
+            problems = login_problems(conn) if wrong_encoding is None else []
     except psycopg.Error as e:
         log.error("cannot check the service login's rights, so not starting: %s", type(e).__name__)
         server.server_close()
         server.app.pool.close()
         return 1
+    if wrong_encoding is not None:
+        log.error("not starting: %s", wrong_encoding)
+        server.server_close()
+        server.app.pool.close()
+        return 2
     if problems:
         log.error("the service login has rights beyond design.md section 7, so not starting: %s", "; ".join(problems))
         server.server_close()

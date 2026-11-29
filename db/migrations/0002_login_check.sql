@@ -3,7 +3,8 @@
 -- service calls it for itself when it starts and refuses to start if the list is not empty.
 --
 -- It runs with the rights of whoever calls it (SECURITY INVOKER) and with a fixed search_path, so no object another
--- role created can stand in for the catalog functions it uses. Coffer's tables are in the schema public.
+-- role created can stand in for the catalog functions it uses. Coffer's tables are in the schema public, and every
+-- name there is written in full (the migration runs with the search_path pg_catalog, pg_temp).
 
 create function public.coffer_login_problems(login name) returns setof text
   language plpgsql stable security invoker
@@ -31,6 +32,13 @@ begin
   -- A member of a role can SET ROLE to it, whether or not it inherits the role's rights.
   if exists (select 1 from pg_auth_members where member = r.oid) then
     return next 'it is a member of another role, so it could SET ROLE to it';
+  end if;
+  -- And the other way round: a role that is a member of the login can SET ROLE to it, and so read and write
+  -- Coffer's tables with the login's rights.
+  select string_agg(pg_get_userbyid(m.member), ', ' order by pg_get_userbyid(m.member)) into t
+    from pg_auth_members m where m.roleid = r.oid;
+  if t is not null then
+    return next format('another role is a member of it (%s), so it could SET ROLE to it', t);
   end if;
 
   -- An owner holds every right on what it owns. The database's owner owns the schema public through

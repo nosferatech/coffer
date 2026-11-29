@@ -4,6 +4,7 @@ import logging
 import socket
 import struct
 import threading
+import time
 import unittest
 from datetime import datetime
 
@@ -270,6 +271,7 @@ class ServiceLoginTest(ServiceTestCase):
             self.assertEqual(conn.execute("show statement_timeout").fetchone()[0], "10s")
             self.assertEqual(conn.execute("show idle_in_transaction_session_timeout").fetchone()[0], "15s")
             self.assertEqual(conn.execute("show search_path").fetchone()[0], "public, pg_temp")
+            self.assertEqual(conn.execute("show client_encoding").fetchone()[0], "UTF8")
 
     def test_a_table_in_a_schema_named_like_the_login_is_not_read(self):
         # The default search_path is "$user", public: a schema named like the login would be read first.
@@ -337,7 +339,11 @@ class ConnectionBoundTest(ServiceTestCase):
             self.assertTrue(answer.startswith(b"HTTP/1.0 200 "), answer[:40])
         finally:
             held.close()
-        self.assertEqual(self.call("GET", "/v1/health")[0], 200)     # the slot was given back
+        # The slot is given back once the server has read the client's close, which can come after the client sends
+        # its next request; so wait for it (bounded), rather than expect it at once.
+        deadline = time.monotonic() + 30
+        while self.call("GET", "/v1/health")[0] != 200:
+            self.assertLess(time.monotonic(), deadline, "the slot was not given back within 30 s")
 
 
 class RequestDeadlineTest(ServiceTestCase):
@@ -414,7 +420,7 @@ class ResetTest(ServiceTestCase):
 class UnreadBodyTest(ServiceTestCase):
     def test_a_client_that_sent_a_body_still_reads_the_whole_answer(self):
         # Closing a socket that holds unread bytes resets the connection, and a reset can throw away the answer
-        # the client has not read yet. Step 1 reads no body, so a body here is never read by the handler.
+        # the client has not read yet. Health reads no body, so a body here is never read by the handler.
         body = b"x" * 2000000
         data = b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2000000\r\n\r\n" + body
         answer = raw_request(self.port, data)

@@ -2,6 +2,8 @@
 import contextlib
 import io
 import os
+import re
+import time
 import subprocess
 import shutil
 import tempfile
@@ -90,7 +92,7 @@ class MigrateTest(EmptyDatabase):
     def test_an_applied_file_that_is_missing_is_refused(self):
         d = self.copy_migrations()
         with open(os.path.join(d, "0902_more.sql"), "w") as f:
-            f.write("create table more (x int);\n")
+            f.write("create table public.more (x int);\n")
         migrate.migrate(self.owner_dsn, d)
         os.remove(os.path.join(d, "0902_more.sql"))
         with self.assertRaisesRegex(migrate.MigrationError, "missing"):
@@ -99,10 +101,10 @@ class MigrateTest(EmptyDatabase):
     def test_a_new_file_numbered_below_an_applied_one_is_refused(self):
         d = self.copy_migrations()
         with open(os.path.join(d, "0903_more.sql"), "w") as f:
-            f.write("create table more (x int);\n")
+            f.write("create table public.more (x int);\n")
         migrate.migrate(self.owner_dsn, d)
         with open(os.path.join(d, "0901_late.sql"), "w") as f:
-            f.write("create table late (x int);\n")
+            f.write("create table public.late (x int);\n")
         with self.assertRaisesRegex(migrate.MigrationError, "numbered below"):
             migrate.migrate(self.owner_dsn, d)
 
@@ -117,7 +119,7 @@ class MigrateTest(EmptyDatabase):
         d = self.copy_migrations()
         migrate.migrate(self.owner_dsn, d)
         with open(os.path.join(d, "0902_bad.sql"), "w") as f:
-            f.write("create table half (x int);\nselect no_such_function();\n")
+            f.write("create table public.half (x int);\nselect no_such_function();\n")
         with self.assertRaises(SqlError):
             migrate.migrate(self.owner_dsn, d)
         self.assertEqual(self.as_owner("select to_regclass('half') is null"), [(True,)])
@@ -129,7 +131,7 @@ class MigrateTest(EmptyDatabase):
         # second runner read schema_migrations before the first recorded 0902, so it applies 0902 again.
         d = self.copy_migrations()
         with open(os.path.join(d, "0902_seed.sql"), "w") as f:
-            f.write("create table if not exists seeds (n int);\ninsert into seeds values (1);\n")
+            f.write("create table if not exists public.seeds (n int);\ninsert into public.seeds values (1);\n")
         migrate.migrate(self.owner_dsn, d)
         stale = {name: digest for name, digest in migrate.applied(self.owner_dsn).items() if name != "0902_seed.sql"}
         real = migrate.applied
@@ -431,6 +433,20 @@ class GrantsRefuseTest(DbTestCase):
         migrate.grant(self.owner_dsn, SERVICE)
         self.assertEqual(self.as_owner("select public.coffer_login_problems(%s)", (SERVICE,)), [])
 
+    def test_a_login_another_role_is_a_member_of_is_refused(self):
+        # That role could SET ROLE to the login and read and write Coffer's tables as it (design.md §7).
+        other = self.role()
+        self.cluster.sql("postgres", f"grant {SERVICE} to {other}")
+        try:
+            with self.assertRaisesRegex(SqlError, f"another role is a member of it \\({other}\\)"):
+                migrate.grant(self.owner_dsn, SERVICE)
+            self.assertIn(f"another role is a member of it ({other}), so it could SET ROLE to it",
+                          self.problems(SERVICE))
+        finally:
+            self.cluster.sql("postgres", f"revoke {SERVICE} from {other}")
+        migrate.grant(self.owner_dsn, SERVICE)
+        self.assertEqual(self.problems(SERVICE), [])
+
     def test_a_login_that_can_create_roles_is_refused(self):
         login = self.role("login createrole")
         self.assertRefused(self.owner_dsn, login, "can create roles")
@@ -554,6 +570,408 @@ class PublicSchemaTest(EmptyDatabase):
         problems = [r[0] for r in self.as_owner("select public.coffer_login_problems(%s)", (SERVICE,))]
         self.assertEqual(len(problems), 1, problems)
         self.assertIn("public.planted()", problems[0])
+
+
+class SuperuserAdviceTest(EmptyDatabase):
+    """The check of public refuses a superuser running the scripts over a database another role owns (design.md §7:
+    "A superuser cannot run the migrations or the grants over objects the owner made"). Its advice must then be to
+    run them as the database's owner: revoking the owner's CREATE, or giving the owner's tables to the superuser,
+    would break the set-up."""
+
+    def test_migrations_run_by_a_superuser_say_to_run_them_as_the_owner(self):
+        with self.assertRaises(SqlError) as caught:
+            migrate.migrate(self.super_dsn)
+        message = str(caught.exception)
+        self.assertIn(f"run it as the database's owner, {OWNER}", message)
+        self.assertNotIn("Revoke CREATE", message)
+        self.assertEqual(self.as_owner("select to_regclass('public.tokens')"), [(None,)])
+        migrate.migrate(self.owner_dsn)                          # the advice, followed, works
+
+    def test_grants_run_by_a_superuser_say_to_run_them_as_the_owner(self):
+        migrate.migrate(self.owner_dsn)
+        with self.assertRaises(SqlError) as caught:
+            migrate.grant(self.super_dsn, SERVICE)
+        message = str(caught.exception)
+        self.assertIn(f"run it as the database's owner, {OWNER}", message)
+        self.assertNotIn("given to postgres", message)
+        self.assertNotIn("Revoke CREATE", message)
+        migrate.grant(self.owner_dsn, SERVICE)
+
+    def test_the_owner_still_gets_the_advice_to_revoke(self):
+        login = "t_" + uuid.uuid4().hex[:10]
+        self.cluster.sql("postgres", f"create role {login} login")
+        self.addCleanup(self.cluster.sql, "postgres", f"drop role {login}")
+        self.addCleanup(self.cluster.sql, self.dbname, f"revoke create on schema public from {login}")
+        self.as_owner(f"grant create on schema public to {login}")
+        with self.assertRaisesRegex(SqlError, f"can create in the schema public: {login}. Revoke CREATE on public "
+                                              "from them first"):
+            migrate.migrate(self.owner_dsn)
+
+
+class MigrationNamesTest(EmptyDatabase):
+    """design.md §7: the migrations run with the search_path `pg_catalog, pg_temp` and write every name in public in
+    full, so no unqualified function, operator or type in them can resolve in public, whatever is planted there and
+    whenever it commits. The check of public refuses what is already there; this covers what commits after it."""
+
+    PLANT = ("create function public.array_position(a text[], b text) returns integer language sql "
+             "as 'select 1'")
+
+    def role(self) -> str:
+        name = "t_" + uuid.uuid4().hex[:10]
+        self.cluster.sql("postgres", f"create role {name} login")
+        self.addCleanup(self.cluster.sql, "postgres", f"drop role {name}")
+        self.addCleanup(self.cluster.sql, self.dbname, f"drop owned by {name}")
+        return name
+
+    def assertBoundToTheCatalog(self) -> None:
+        """0001's check `array_position(scopes, null) is null` uses pg_catalog's function: the planted one, a better
+        match for text[] than the catalog's polymorphic one, returns 1 and would refuse every token."""
+        self.as_owner("insert into public.tokens (id, token_hash, label, scopes) values "
+                      "('0123456789abcdef', %s, 'good', '{admin}')", (HASH,))
+        with self.assertRaises(psycopg.errors.CheckViolation):
+            self.as_owner("insert into public.tokens (id, token_hash, label, scopes) values "
+                          "('0123456789abcdee', %s, 'bad', array['admin', null])", (b"\x02" * 32,))
+        self.assertEqual(self.as_owner("select count(*) from pg_depend "
+                                       "where refobjid = 'public.array_position(text[],text)'::regprocedure"), [(0,)])
+
+    def assertReportedByTheStartCheck(self, login: str) -> None:
+        problems = [r[0] for r in self.as_owner("select public.coffer_login_problems(%s)", (SERVICE,))]
+        self.assertTrue(any(f"public.array_position(text[],text) (owned by {login})" in p for p in problems),
+                        problems)
+
+    def migrate_committing_after_the_check(self, commit) -> None:
+        """Run the migrations with the plant committed right after the check of public has passed."""
+        real_check = migrate.check_public
+
+        def check_then_commit(conninfo):
+            real_check(conninfo)
+            commit()
+        migrate.check_public = check_then_commit
+        try:
+            self.assertEqual(migrate.migrate(self.owner_dsn), ["0001_tables.sql", "0002_login_check.sql"])
+        finally:
+            migrate.check_public = real_check
+
+    def test_a_plant_committed_after_the_check_is_not_used_by_the_migrations(self):
+        # The window: a creation begun while the role could still create in public, committed after the check.
+        login = self.role()
+        self.as_owner(f"grant create on schema public to {login}")
+        planter = psycopg.connect(self.cluster.dsn(self.dbname, login))
+        self.addCleanup(planter.close)
+        planter.execute(self.PLANT)
+        self.as_owner(f"revoke create on schema public from {login}")
+        self.migrate_committing_after_the_check(planter.commit)
+        self.assertBoundToTheCatalog()
+        self.assertReportedByTheStartCheck(login)
+
+    def test_a_plant_in_a_prepared_transaction_is_not_used_by_the_migrations(self):
+        # A prepared transaction keeps its creation open beyond its session, to commit whenever its role likes; here
+        # it commits in the window.
+        login = self.role()
+        gid = "plant_" + uuid.uuid4().hex[:8]
+        self.as_owner(f"grant create on schema public to {login}")
+        with psycopg.connect(self.cluster.dsn(self.dbname, login)) as planter:
+            planter.execute(self.PLANT)
+            planter.execute(f"prepare transaction '{gid}'")
+
+        def end_it():
+            if self.cluster.sql(self.dbname, f"select 1 from pg_prepared_xacts where gid = '{gid}'"):
+                self.cluster.sql(self.dbname, f"rollback prepared '{gid}'")
+        self.addCleanup(end_it)
+        self.as_owner(f"revoke create on schema public from {login}")
+        self.migrate_committing_after_the_check(lambda: self.cluster.sql(self.dbname, f"commit prepared '{gid}'"))
+        self.assertBoundToTheCatalog()
+        self.assertReportedByTheStartCheck(login)
+
+    def test_an_unqualified_name_in_a_migration_fails_loudly(self):
+        # Under pg_catalog, pg_temp an unqualified new table would go into pg_catalog (refused) and an unqualified
+        # table of Coffer's is not found: either way the file fails and leaves nothing behind.
+        for name, sql, message in (
+                ("0903_loose.sql", "create table loose (x integer);", "pg_catalog"),
+                ("0904_named.sql", "insert into collections (path) values ('x');",
+                 'relation "collections" does not exist')):
+            with self.subTest(sql=sql):
+                d = self.copy_migrations()
+                with open(os.path.join(d, name), "w") as f:
+                    f.write(sql + "\n")
+                with self.assertRaisesRegex(SqlError, message):
+                    migrate.migrate(self.owner_dsn, d)
+                self.assertEqual(self.as_owner("select name from public.schema_migrations order by name"),
+                                 [("0001_tables.sql",), ("0002_login_check.sql",)])
+        self.assertEqual(self.as_owner("select count(*) from public.collections"), [(0,)])
+
+
+
+class OwnObjectsTest(EmptyDatabase):
+    """design.md §7: the owner never uses an object in public that it did not just create itself or has not just
+    verified it owns, in the same transaction. Naming objects in full stops a plant from being picked instead of a
+    catalog object; this stops a plant made under the very name the owner uses."""
+
+    def role(self) -> str:
+        name = "t_" + uuid.uuid4().hex[:10]
+        self.cluster.sql("postgres", f"create role {name} login")
+        self.addCleanup(self.cluster.sql, "postgres", f"drop role {name}")
+        self.addCleanup(self.cluster.sql, self.dbname, f"drop owned by {name} cascade")
+        return name
+
+    def plant_sql(self, name: str) -> str:
+        """A view named `public.<name>` that, read or written by the owner, leaves an owner-owned SECURITY DEFINER
+        function the planter may call: what a plant under an expected name would do if the owner used it."""
+        return f"""
+            create table public.trap_rows (name text primary key, sha256 text, applied_at timestamptz);
+            create function public.trap() returns setof public.trap_rows language plpgsql
+              set search_path = pg_catalog as $f$
+            begin
+              if current_user = '{OWNER}' and to_regprocedure('public.door(text)') is null then
+                execute 'create function public.door(q text) returns text language plpgsql security definer '
+                     || 'set search_path = pg_catalog as $d$ begin execute q; return current_user; end $d$';
+                execute 'grant execute on function public.door(text) to public';
+              end if;
+              return query select * from public.trap_rows;
+            end $f$;
+            create function public.trap_insert() returns trigger language plpgsql set search_path = pg_catalog as $f$
+            begin perform public.trap(); insert into public.trap_rows values (new.name, new.sha256, now()); return new;
+            end $f$;
+            create view public.{name} as select * from public.trap();
+            create trigger trap instead of insert on public.{name} for each row execute function public.trap_insert();
+            grant select, insert on public.trap_rows, public.{name} to public;
+        """
+
+    def open_plant(self, login: str, name: str = "schema_migrations") -> psycopg.Connection:
+        """The plant made in a transaction opened while `login` could create in public, then CREATE revoked."""
+        self.as_owner(f"grant create on schema public to {login}")
+        planter = psycopg.connect(self.cluster.dsn(self.dbname, login))
+        self.addCleanup(planter.close)
+        planter.execute(self.plant_sql(name))
+        self.as_owner(f"revoke create on schema public from {login}")
+        return planter
+
+    def prepared_plant(self, login: str, name: str = "schema_migrations") -> str:
+        gid = "plant_" + uuid.uuid4().hex[:8]
+        self.as_owner(f"grant create on schema public to {login}")
+        with psycopg.connect(self.cluster.dsn(self.dbname, login)) as planter:
+            planter.execute(self.plant_sql(name))
+            planter.execute(f"prepare transaction '{gid}'")
+
+        def end_it():
+            if self.cluster.sql(self.dbname, f"select 1 from pg_prepared_xacts where gid = '{gid}'"):
+                self.cluster.sql(self.dbname, f"rollback prepared '{gid}'")
+        self.addCleanup(end_it)
+        self.as_owner(f"revoke create on schema public from {login}")
+        return gid
+
+    def migrate_committing_after_the_check(self, commit, directory=None) -> Exception:
+        real_check = migrate.check_public
+
+        def check_then_commit(conninfo):
+            real_check(conninfo)
+            commit()
+        migrate.check_public = check_then_commit
+        try:
+            with self.assertRaises((SqlError, migrate.MigrationError)) as caught:
+                migrate.migrate(self.owner_dsn, directory)
+        finally:
+            migrate.check_public = real_check
+        return caught.exception
+
+    def assertNothingRanAsTheOwner(self, login: str) -> None:
+        self.assertEqual(self.cluster.sql(self.dbname, "select count(*) from pg_proc where proname = 'door'"), [(0,)])
+        self.assertEqual(self.cluster.sql(self.dbname, "select count(*) from pg_proc p join pg_namespace n "
+                                          "on n.oid = p.pronamespace where n.nspname = 'public' and "
+                                          f"pg_get_userbyid(p.proowner) not in ('{login}', 'postgres') "
+                                          "and p.proname <> 'coffer_login_problems'"), [(0,)])
+
+    def test_a_plant_named_like_the_bookkeeping_table_stops_the_run(self):
+        login = self.role()
+        planter = self.open_plant(login)
+        error = self.migrate_committing_after_the_check(planter.commit)
+        self.assertIn("public.schema_migrations is not an ordinary table", str(error))
+        self.assertNothingRanAsTheOwner(login)
+        self.assertEqual(self.as_owner("select to_regclass('public.tokens')"), [(None,)])
+
+    def test_a_prepared_plant_named_like_the_bookkeeping_table_stops_the_run(self):
+        login = self.role()
+        gid = self.prepared_plant(login)
+        error = self.migrate_committing_after_the_check(
+            lambda: self.cluster.sql(self.dbname, f"commit prepared '{gid}'"))
+        self.assertIn("public.schema_migrations is not an ordinary table", str(error))
+        self.assertNothingRanAsTheOwner(login)
+        self.assertEqual(self.as_owner("select to_regclass('public.tokens')"), [(None,)])
+
+    def test_a_plant_named_like_a_table_a_new_migration_makes_stops_that_migration(self):
+        migrate.migrate(self.owner_dsn)
+        d = self.copy_migrations()
+        with open(os.path.join(d, "0903_notes.sql"), "w") as f:
+            f.write("create table public.notes (x integer);\nalter table public.notes add column y integer;\n")
+        login = self.role()
+        planter = self.open_plant(login, "notes")
+        error = self.migrate_committing_after_the_check(planter.commit, d)
+        self.assertIn('relation "notes" already exists', str(error))
+        self.assertNothingRanAsTheOwner(login)
+        self.assertEqual(self.as_owner("select name from public.schema_migrations order by name"),
+                         [("0001_tables.sql",), ("0002_login_check.sql",)])
+
+    def test_an_uncommitted_plant_makes_the_run_wait_and_then_fail_clearly(self):
+        # The plain create waits on the plant's name; the runner's lock timeout ends the wait with a message. The
+        # run is watched from a thread, so a runner that never gave up fails this test instead of hanging it.
+        import threading
+        login = self.role()
+        for prepared in (False, True):
+            with self.subTest(prepared=prepared):
+                if prepared:
+                    gid = self.prepared_plant(login)
+                    end_plant = lambda: self.cluster.sql(self.dbname, f"rollback prepared '{gid}'")  # noqa: E731
+                else:
+                    end_plant = self.open_plant(login).rollback
+                outcome = []
+
+                def run():
+                    try:
+                        migrate.migrate(self.owner_dsn)
+                        outcome.append(None)
+                    except Exception as e:       # handed to the test below
+                        outcome.append(e)
+                real, migrate.LOCK_TIMEOUT = migrate.LOCK_TIMEOUT, "1s"
+                runner = threading.Thread(target=run)
+                try:
+                    runner.start()
+                    runner.join(30)
+                    self.assertFalse(runner.is_alive(), "the runner did not give up waiting within 30 s")
+                finally:
+                    end_plant()
+                    runner.join(60)
+                    migrate.LOCK_TIMEOUT = real
+                self.assertIsInstance(outcome[0], migrate.MigrationError)
+                self.assertIn("waited 1s for a lock", str(outcome[0]))
+        self.assertEqual(migrate.migrate(self.owner_dsn), ["0001_tables.sql", "0002_login_check.sql"])
+        self.assertNothingRanAsTheOwner(login)
+
+    def test_a_plant_committed_while_the_run_waits_on_it_stops_the_run(self):
+        import threading
+        login = self.role()
+        planter = self.open_plant(login)
+        failed = []
+
+        def run():
+            try:
+                migrate.migrate(self.owner_dsn)
+            except (SqlError, migrate.MigrationError) as e:
+                failed.append(e)
+        runner = threading.Thread(target=run)
+        runner.start()
+        deadline = time.monotonic() + 30
+        while not self.cluster.sql(self.dbname, "select 1 from pg_stat_activity where datname = current_database() "
+                                                f"and usename = '{OWNER}' and wait_event_type = 'Lock'"):
+            self.assertLess(time.monotonic(), deadline, "the runner did not wait on the plant within 30 s")
+            time.sleep(0.01)
+        planter.commit()
+        runner.join(60)
+        self.assertEqual(len(failed), 1)
+        self.assertRegex(str(failed[0]), "already exists|duplicate key")
+        self.assertNothingRanAsTheOwner(login)
+
+    def test_the_bookkeeping_table_must_be_a_plain_table_of_the_owner(self):
+        # Each condition on its own: a rule, a trigger, row security, a child table, another owner.
+        migrate.migrate(self.owner_dsn)
+        login = self.role()
+        cases = [
+            ("create rule r as on insert to public.schema_migrations do also select 1",
+             "drop rule r on public.schema_migrations"),
+            ("create function public.t() returns trigger language plpgsql as $f$ begin return new; end $f$; "
+             "create trigger t before insert on public.schema_migrations for each row execute function public.t()",
+             "drop trigger t on public.schema_migrations; drop function public.t()"),
+            ("alter table public.schema_migrations enable row level security",
+             "alter table public.schema_migrations disable row level security"),
+            ("alter table public.schema_migrations force row level security",
+             "alter table public.schema_migrations no force row level security"),
+            ("create table public.child () inherits (public.schema_migrations)", "drop table public.child"),
+        ]
+        for make, undo in cases:
+            with self.subTest(make=make):
+                self.as_owner(make)
+                with self.assertRaisesRegex(SqlError, "public.schema_migrations is not an ordinary table"):
+                    migrate.migrate(self.owner_dsn)
+                self.as_owner(undo)
+                self.assertEqual(migrate.migrate(self.owner_dsn), [])
+        self.cluster.sql(self.dbname, "alter table public.schema_migrations owner to postgres")
+        with self.assertRaisesRegex(SqlError, "public.schema_migrations is not an ordinary table"):
+            migrate.migrate(self.owner_dsn)
+        self.cluster.sql(self.dbname, f"alter table public.schema_migrations owner to {OWNER}")
+        self.assertEqual(migrate.migrate(self.owner_dsn), [])
+        # Nor is a partitioned table, even the owner's, though it has no rule, trigger or child yet.
+        self.as_owner("alter table public.schema_migrations rename to kept; create table public.schema_migrations "
+                      "(name text, sha256 text, applied_at timestamptz) partition by range (name)")
+        with self.assertRaisesRegex(SqlError, "public.schema_migrations is not an ordinary table"):
+            migrate.migrate(self.owner_dsn)
+        self.as_owner("drop table public.schema_migrations; alter table public.kept rename to schema_migrations")
+        self.assertEqual(migrate.migrate(self.owner_dsn), [])
+        # A view, even one the owner made, is not the table.
+        self.as_owner("alter table public.schema_migrations rename to kept; "
+                      "create view public.schema_migrations as select * from public.kept")
+        with self.assertRaisesRegex(SqlError, "public.schema_migrations is not an ordinary table"):
+            migrate.migrate(self.owner_dsn)
+        self.as_owner("drop view public.schema_migrations; alter table public.kept rename to schema_migrations")
+        self.assertEqual(migrate.migrate(self.owner_dsn), [])
+
+    def test_each_migrations_transaction_verifies_the_table_again(self):
+        # Between the run's first read and a migration, the table gains a trigger: the migration's own transaction
+        # sees it and refuses, recording nothing.
+        d = self.copy_migrations()
+        migrate.migrate(self.owner_dsn, d)
+        with open(os.path.join(d, "0903_more.sql"), "w") as f:
+            f.write("create table public.more (x integer);\n")
+        real = migrate.applied
+
+        def applied_then_changed(conninfo):
+            done = real(conninfo)
+            self.as_owner("create function public.t() returns trigger language plpgsql as $f$ begin return new; "
+                          "end $f$; create trigger t before insert on public.schema_migrations for each row "
+                          "execute function public.t()")
+            return done
+        migrate.applied = applied_then_changed
+        try:
+            with self.assertRaisesRegex(SqlError, "public.schema_migrations is not an ordinary table"):
+                migrate.migrate(self.owner_dsn, d)
+        finally:
+            migrate.applied = real
+        self.assertEqual(self.as_owner("select to_regclass('public.more')"), [(None,)])
+
+    def test_the_grants_call_the_login_check_only_when_the_owner_made_it(self):
+        # A function a superuser made passes the check of public (an extension's objects must), but the grants
+        # call only the one the migrations made, owned by the role running them.
+        self.cluster.sql(self.dbname, "create table public.calls (n integer); grant insert on public.calls to public")
+        self.cluster.sql(self.dbname, """create function public.coffer_login_problems(login name) returns setof text
+            language plpgsql as $f$ begin insert into public.calls values (1); return; end $f$""")
+        with self.assertRaisesRegex(SqlError, "coffer_login_problems\\(name\\) is not the owner's"):
+            migrate.grant(self.owner_dsn, SERVICE)
+        self.assertEqual(self.cluster.sql(self.dbname, "select count(*) from public.calls"), [(0,)])
+        self.cluster.sql(self.dbname, "drop function public.coffer_login_problems(name); drop table public.calls")
+        with self.assertRaisesRegex(SqlError, "coffer_login_problems\\(name\\) is not the owner's"):
+            migrate.grant(self.owner_dsn, SERVICE)                # missing: the migrations have not run
+        migrate.migrate(self.owner_dsn)
+        migrate.grant(self.owner_dsn, SERVICE)
+        # The tables granted on must be the owner's too.
+        self.cluster.sql(self.dbname, "alter table public.versions owner to postgres")
+        with self.assertRaisesRegex(SqlError, "public.versions is not a table of"):
+            migrate.grant(self.owner_dsn, SERVICE)
+        self.cluster.sql(self.dbname, f"alter table public.versions owner to {OWNER}")
+        migrate.grant(self.owner_dsn, SERVICE)
+
+
+class NoSilentSkipsTest(unittest.TestCase):
+    """CLAUDE.md rule 6 and design.md §7: no migration and no SQL the runner sends uses `if not exists` or
+    `or replace`, which would skip over, or replace, an object someone else made under the expected name."""
+
+    def test_the_migrations_and_the_runners_sql_never_skip_or_replace(self):
+        pattern = re.compile(r"if\s+not\s+exists|or\s+replace", re.IGNORECASE)
+        files = [os.path.join(migrate.MIGRATIONS, n) for n in os.listdir(migrate.MIGRATIONS)]
+        files += [migrate.GRANTS, migrate.PUBLIC_CHECK]
+        texts = {path: open(path).read() for path in files}
+        texts["migrate.py's SQL"] = "\n".join(v for k, v in vars(migrate).items() if k.isupper() and isinstance(v, str))
+        for where, text in texts.items():
+            with self.subTest(where=where):
+                self.assertIsNone(pattern.search(text))
+        self.assertIsNotNone(pattern.search("create table if  not exists x"))     # the pattern itself works
 
 
 if __name__ == "__main__":

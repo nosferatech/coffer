@@ -19,6 +19,7 @@ import json
 import logging
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -65,14 +66,46 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+PREFIX = "coffer-test-pg-"
+
+
+def remove_orphans(pg_bin: str) -> None:
+    """Stop and remove the clusters of earlier runs whose process has died. A run killed outright (SIGKILL, a
+    timeout's kill) cannot clean up after itself, so the next run does; each cluster's folder names its run's pid."""
+    for folder in glob.glob(os.path.join(tempfile.gettempdir(), PREFIX + "*")):
+        try:
+            with open(os.path.join(folder, "owner.pid")) as f:
+                pid = int(f.read())
+        except (OSError, ValueError):
+            continue                 # not one of ours, or still being made: leave it alone
+        try:
+            os.kill(pid, 0)
+            continue                 # its run is still alive
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            continue
+        subprocess.run([os.path.join(pg_bin, "pg_ctl"), "-D", os.path.join(folder, "data"), "-m", "immediate",
+                        "-w", "stop"], capture_output=True)
+        shutil.rmtree(folder, ignore_errors=True)
+
+
 class Cluster:
-    """One Postgres cluster for the whole test run, removed when the run ends."""
+    """One Postgres cluster for the whole test run, removed when the run ends: at exit, or on SIGTERM (which
+    would otherwise end the process without running exit handlers). A run killed outright leaves it behind for
+    the next run's `remove_orphans`."""
 
     def __init__(self) -> None:
         self.bin = find_pg_bin()
+        remove_orphans(self.bin)
         os.environ["PSQL"] = os.path.join(self.bin, "psql")     # for migrate.py and coffer_service.psql
-        self.dir = tempfile.mkdtemp(prefix="coffer-test-pg-")
+        self.dir = tempfile.mkdtemp(prefix=PREFIX)
+        with open(os.path.join(self.dir, "owner.pid"), "w") as f:
+            f.write(str(os.getpid()))
         self.data = os.path.join(self.dir, "data")
+        atexit.register(self.stop)
+        if signal.getsignal(signal.SIGTERM) == signal.SIG_DFL:
+            signal.signal(signal.SIGTERM, self._stop_and_exit)
         self.port = free_port()
         self._run("initdb", "-D", self.data, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C")
         # A cluster that listens on loopback TCP only, trades durability for speed (it is thrown away), and keeps
@@ -82,7 +115,6 @@ class Cluster:
         with open(os.path.join(self.data, "postgresql.conf"), "a") as conf:
             conf.writelines(f"{name} = {value}\n" for name, value in settings.items())
         self._run("pg_ctl", "-D", self.data, "-l", os.path.join(self.dir, "log"), "-w", "start")
-        atexit.register(self.stop)
         self.sql("postgres", f"create role {OWNER} login")
         self.sql("postgres", f"create role {SERVICE} login")
         self.sql("postgres", f"create database {TEMPLATE} owner {OWNER}")
@@ -101,6 +133,10 @@ class Cluster:
         with psycopg.connect(self.dsn(dbname, user), autocommit=True) as conn:
             cur = conn.execute(sql)
             return cur.fetchall() if cur.description else []
+
+    def _stop_and_exit(self, signum: int, frame: Any) -> None:
+        self.stop()
+        os._exit(128 + signum)
 
     def stop(self) -> None:
         subprocess.run([os.path.join(self.bin, "pg_ctl"), "-D", self.data, "-m", "immediate", "-w", "stop"],

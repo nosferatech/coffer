@@ -405,18 +405,25 @@ coffer restore --dir ./snapshot [games/sheets]           # paths restore only wh
 - **`--dir` is meant for git.** Each document becomes `games/sheets/alice.json`, holding the body alone, with a final
   newline, beside an index `coffer-backup.json` of each version and etag (no times, no server address), so backing
   up an unchanged store twice shows no diff. A second backup updates the folder and removes the files of documents
-  gone from the store. It never replaces or removes a file it did not write, or one you edited since, without
-  `--replace`: it stops first and lists them all. Other files are left alone.
-- **Restoring from a folder** takes each etag from the index: an edited file becomes a new version if the store has
-  not changed since, and a conflict (exit 20, nothing written) if it has. A file the index does not name can create a
-  document but never overwrite one without `--force`. It reads only `.json` files inside collection folders, skips
-  dot-folders such as `.git`, and refuses symbolic links and any file that is not a valid document, naming them all
-  before anything is sent. Once the restore is applied, the tool backs the restored collections up into the folder
-  again so the index holds the new versions (`--no-refresh` to skip that).
+  gone from the store. It never replaces or removes a file it did not write, or one whose value you changed since
+  (line endings, spacing and key order do not count), without `--replace`: it stops first and lists them all. Other
+  files are left alone. The files hold the documents' text exactly, control characters included: look at them with
+  a viewer that shows such characters.
+- **Restoring from a folder** sends only what the folder's index knows, plus what you name after the folder: a file
+  in a collection the index does not list stops the restore unless you name that collection or document, and a
+  collection is created only when you name it (`coffer restore --dir ./snapshot games/new`). Each etag comes from the
+  index: an edited file becomes a new version if the store has not changed since, and a conflict (exit 20, nothing
+  written) if it has. A new file in a listed collection can create a document but never overwrite one without
+  `--force`. It reads only `.json` files inside collection folders, skips dot-folders such as `.git`, and refuses
+  symbolic links and any file that is not a valid document, naming them all before anything is sent. Once the
+  restore is applied, the files it sent whose value now equals the store's are rewritten in the tool's form with
+  their new versions in the index; any other file is left exactly as it is and named (`--no-refresh` to skip this).
 - **The report** of a restore lists what was created, updated, left alone and in conflict (with who wrote the current
   version); `--json` gives the server's answer. `--dry-run` writes nothing, but the real restore can still be refused
   by the write limit, which a dry run does not count. **`--force` writes over conflicts only**: where the store is
   newer than an unedited file, it leaves the document alone, and the output says how to roll back instead.
+- **One large collection.** A backup names collections, so a collection whose backup is larger than the server's
+  `max_restore_bytes` cannot be backed up through the API: raise that setting, and keep the database's own backups.
 - **Large restores.** The tool refuses, before sending, a restore over the service's default limits (16 MiB, 10,000
   collections and documents), listing each collection's size: name collections or subtrees to restore part at a time.
   `--no-local-limits` skips the check for a server set to larger limits. A backup or restore answered 503 `busy` is

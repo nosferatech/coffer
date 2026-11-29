@@ -108,10 +108,12 @@ class Cluster:
             signal.signal(signal.SIGTERM, self._stop_and_exit)
         self.port = free_port()
         self._run("initdb", "-D", self.data, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--locale=C")
-        # A cluster that listens on loopback TCP only, trades durability for speed (it is thrown away), and keeps
-        # its clock in a zone far from UTC, so that a time that loses its zone on the way shows up wrong.
+        # A cluster that listens on loopback TCP only, trades durability for speed (it is thrown away), keeps its
+        # clock in a zone far from UTC, so that a time that loses its zone on the way shows up wrong, and allows
+        # prepared transactions, which one test uses as an attacker would.
         settings = {"port": str(self.port), "listen_addresses": "'127.0.0.1'", "unix_socket_directories": "''",
-                    "fsync": "off", "synchronous_commit": "off", "timezone": "'Pacific/Chatham'"}
+                    "fsync": "off", "synchronous_commit": "off", "timezone": "'Pacific/Chatham'",
+                    "max_prepared_transactions": "10"}
         with open(os.path.join(self.data, "postgresql.conf"), "a") as conf:
             conf.writelines(f"{name} = {value}\n" for name, value in settings.items())
         self._run("pg_ctl", "-D", self.data, "-l", os.path.join(self.dir, "log"), "-w", "start")

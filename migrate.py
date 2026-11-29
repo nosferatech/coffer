@@ -11,7 +11,12 @@ PATH).
 What it promises:
 - The files in db/migrations/ are named NNNN_name.sql and applied in name order, each one in a single transaction
   together with the row in `schema_migrations` that records it, so a file that fails leaves nothing behind.
-- Coffer's tables are in the schema public: each file runs with the search_path `public, pg_temp`.
+- Every script it runs uses the search_path `pg_catalog, pg_temp`, and every name in the schema public is written in
+  full (`public.tokens`), so no unqualified function, operator or type can resolve in public, whatever another role
+  put there and whenever it committed (design.md §7). A migration that leaves a name unqualified fails: a new table
+  would go into pg_catalog (refused), and one of Coffer's is not found. Once a release is deployed, its migrations
+  are frozen: change the schema with a new file.
+- Nothing runs on a database whose encoding is not UTF8 (design.md §8).
 - Nothing runs until db/public_check.sql has found the schema public clean: every object in it belongs to the
   connecting role or a superuser, and no other role can create in it (design.md §7). The grants make the same
   check themselves.
@@ -37,7 +42,10 @@ GRANTS = os.path.join(HERE, "db", "grants.sql")
 PUBLIC_CHECK = os.path.join(HERE, "db", "public_check.sql")
 NAME = re.compile(r"^[0-9]{4}_[a-z0-9_]+\.sql$")
 
-BOOKKEEPING = """
+# Every script below starts with this: nothing in them resolves in public unless written in full.
+CATALOG_PATH = "set search_path = pg_catalog, pg_temp;\n"
+
+BOOKKEEPING = CATALOG_PATH + """
 create table if not exists public.schema_migrations (
   name       text primary key,
   sha256     text not null,
@@ -65,6 +73,16 @@ def run_file(conninfo: str, path: str, variables: Optional[Dict[str, str]] = Non
     return psql(conninfo, f"\\i '{path}'\n", variables)
 
 
+def check_encoding(conninfo: str) -> None:
+    """Coffer needs a UTF8 database (design.md §8); raises MigrationError, saying how to make one, for any other."""
+    encoding = psql(conninfo, CATALOG_PATH + "select pg_encoding_to_char(encoding) from pg_database "
+                              "where datname = current_database()")
+    if encoding != "UTF8":
+        raise MigrationError(f"the database's encoding is {encoding}; Coffer needs UTF8 (design.md section 8). "
+                             "Create the database with encoding 'UTF8', for example: create database coffer owner "
+                             "coffer_owner encoding 'UTF8' locale 'C' template template0")
+
+
 def check_public(conninfo: str) -> None:
     """db/public_check.sql: raises SqlError, naming them, when the schema public holds an object that belongs to
     neither the connecting role nor a superuser, or when another role can create there (design.md §7)."""
@@ -74,7 +92,7 @@ def check_public(conninfo: str) -> None:
 def applied(conninfo: str) -> Dict[str, str]:
     psql(conninfo, BOOKKEEPING)
     out = {}
-    for line in psql(conninfo, "select name || ' ' || sha256 from public.schema_migrations").splitlines():
+    for line in psql(conninfo, CATALOG_PATH + "select name || ' ' || sha256 from public.schema_migrations").splitlines():
         name, digest = line.split(" ")
         out[name] = digest
     return out
@@ -84,6 +102,7 @@ def migrate(conninfo: str, directory: Optional[str] = None) -> List[str]:
     """Apply the pending migrations in `directory` (default db/migrations); return the names applied, in order."""
     directory = directory or MIGRATIONS
     names = migration_files(directory)
+    check_encoding(conninfo)
     check_public(conninfo)                 # before anything that resolves in public runs as this role
     done = applied(conninfo)
     for name in sorted(done):
@@ -102,7 +121,7 @@ def migrate(conninfo: str, directory: Optional[str] = None) -> List[str]:
         if name < newest:
             raise MigrationError(f"{name} is new but numbered below {newest}, which is applied; renumber it")
         script = ("begin;\n"
-                  "set local search_path = public, pg_temp;\n"      # the tables go in public, whoever runs this
+                  "set local search_path = pg_catalog, pg_temp;\n"  # names in public are written in full
                   + raw.decode("utf-8") + "\n;\n"
                   "insert into public.schema_migrations (name, sha256) values (:'coffer_name', :'coffer_sha256');\n"
                   "commit;\n")

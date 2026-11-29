@@ -3,7 +3,8 @@
 -- service calls it for itself when it starts and refuses to start if the list is not empty.
 --
 -- It runs with the rights of whoever calls it (SECURITY INVOKER) and with a fixed search_path, so no object another
--- role created can stand in for the catalog functions it uses. Coffer's tables are in the schema public.
+-- role created can stand in for the catalog functions it uses. Coffer's tables are in the schema public, and every
+-- name there is written in full (the migration runs with the search_path pg_catalog, pg_temp).
 
 create function public.coffer_login_problems(login name) returns setof text
   language plpgsql stable security invoker

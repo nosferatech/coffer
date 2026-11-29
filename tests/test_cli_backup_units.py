@@ -140,6 +140,38 @@ class FolderDocumentsTest(TempDir):
                                      "g/t": "a symbolic link, which coffer does not follow",
                                      "g/s/pipe.json": "not a regular file"})
 
+    def test_a_link_where_nothing_would_be_read_is_ignored(self):
+        outside = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, outside, True)
+        self.write("g/s/a.json")
+        target = os.path.join(outside, "x.json")
+        with open(target, "w") as f:
+            f.write("{}")
+        os.symlink(target, self.p("top.json"))                  # a top-level .json is not read anyway
+        os.symlink(target, self.p("g", "s", "notes.txt"))       # nor is a name without .json
+        os.symlink(outside, self.p("folder"))                   # a folder would be entered
+        found, bad, ignored = cli.folder_documents(self.dir)
+        self.assertEqual([p for p, _, _ in found], ["g/s/a"])
+        self.assertEqual([rel for rel, _ in bad], ["folder"])
+        self.assertEqual(sorted(ignored), ["g/s/notes.txt (a symbolic link)", "top.json (a symbolic link)"])
+
+    def test_reading_stops_past_the_size_limit(self):
+        for i in range(5):
+            self.write(f"g/s/d{i}.json", '{"s": "%s"}' % ("x" * 100))
+        self.write("coffer-backup.json", json.dumps({"format": "coffer-backup-dir/1", "collections": ["g/s"],
+                                                     "documents": {}}))
+        out = cli.Output(io.BytesIO(), io.BytesIO())
+        with mock.patch.object(cli, "RESTORE_BYTES", 250), \
+                mock.patch.object(cli, "read_regular", wraps=cli.read_regular) as read:
+            code, message, lines = runs(cli.restore_from_folder, self.dir, [], fake_token("i"), out, True)
+        self.assertEqual(code, cli.EXIT["too_large"])
+        self.assertIn("reading stopped after 3 of 5 files", message)
+        self.assertEqual(lines[1], "  g/s: 5 files")
+        self.assertEqual(read.call_count, 1 + 3)               # the index, then three documents
+        with mock.patch.object(cli, "RESTORE_BYTES", 250):
+            collections, _ = cli.restore_from_folder(self.dir, [], fake_token("i"), out, False)
+        self.assertEqual(len(collections[0][1]), 5)
+
     def test_a_name_too_long_for_a_path_is_bad_and_deeper_folders_are_not_entered(self):
         long_name = "a" * 65
         self.write(f"g/{long_name}.json")
@@ -314,6 +346,68 @@ class HostileBackupTest(TempDir):
         code, err = self.run_backup(backup_answer(DOC), "--dir", self.p("snap"))
         self.assertEqual(code, 0, err)
 
+    def test_collections_that_nest_lie_outside_or_share_a_documents_path(self):
+        for collections, expected in (
+                ([{"path": "g/s", "documents": [DOC]}, {"path": "g/s/x", "documents": []}], "below another collection"),
+                ([{"path": "h/t", "documents": []}], "not at or below a path asked for"),
+                ([{"path": "g/s", "documents": [DOC]}, {"path": "g/s/a", "documents": []}],
+                 "a document with the path of the collection g/s/a"),
+                ([{"path": "g/s", "documents": []}, {"path": "g/s", "documents": []}], "a collection twice")):
+            with self.subTest(expected=expected):
+                answer = dict(backup_answer(), collections=collections)
+                code, err = self.run_backup(answer, "--dir", self.p("snap"))
+                self.assertEqual(code, cli.EXIT["bad_answer"], err)
+                self.assertIn(expected, err)
+                self.assertFalse(os.path.exists(self.p("snap")))
+
+
+class CanonicalTest(unittest.TestCase):
+    """§6: "the same value" is what the store means: numbers by their decimal value, key order and spacing aside."""
+
+    def same(self, a, b):
+        return cli.canonical_of(a.encode()) == cli.canonical_of(b.encode())
+
+    def test_equal_values(self):
+        for a, b in (('{"n": 1000}', '{"n": 1e3}'), ('{"n": 1000}', '{"n": 1000.000}'), ('{"n": -0}', '{"n": 0}'),
+                     ('{"n": 1.50}', '{"n": 15e-1}'), ('{"a": 1, "b": [2, {"c": 3}]}', '{"b":[2,{"c":3.0}],"a":1}'),
+                     ('{"n": 0.0e5}', '{"n": -0.000}'), ('{"n": 1e131071}', '{"n": 10e131070}')):
+            with self.subTest(a=a, b=b):
+                self.assertTrue(self.same(a, b))
+
+    def test_different_values(self):
+        for a, b in (('{"n": 1}', '{"n": "1"}'), ('{"n": 1}', '{"n": true}'), ('{"n": 1}', '{"n": -1}'),
+                     ('{"n": 123456789012345678901234567890}', '{"n": 123456789012345678901234567891}'),
+                     ('{"n": 0.1}', '{"n": 0.10000000000000000000000000001}'), ('{"a": [1, 2]}', '{"a": [2, 1]}'),
+                     ('{"a": 1}', '{"a": 1, "b": null}')):
+            with self.subTest(a=a, b=b):
+                self.assertFalse(self.same(a, b))
+
+    def test_not_an_object_or_not_json(self):
+        for raw in (b"[1]", b"{bad", b'{"a": 1, "a": 2}', b"\xff"):
+            self.assertIsNone(cli.canonical_of(raw))
+
+
+class ConflictReasonsTest(unittest.TestCase):
+    """§9: each conflict says why it is one, from the etag the file gave."""
+
+    def test_reasons(self):
+        conflicts = [{"path": p, "current": {"version": cli.Number("3")}} for p in ("g/s/a", "g/s/b", "g/s/c", "g/s/d")]
+        report = {"documents": {"conflicts": conflicts}}
+        etags = {"g/s/a": None, "g/s/b": "9-0123abcd", "g/s/c": "2-0123abcd", "g/s/d": "1-0123abcd"}
+        client = mock.Mock()
+
+        def request(method, path, query=None, **kw):
+            if path == "docs/g/s/c":
+                return cli.Answer(200, {}, {"path": "g/s/c", "version": cli.Number("2"), "etag": "2-0123abcd"})
+            return cli.Answer(200, {}, {"path": "g/s/d", "version": cli.Number("1"), "etag": "1-ffffffff"})
+        client.request.side_effect = request
+        reasons = cli.conflict_reasons(report, etags, client)
+        self.assertIn("gives no version (no etag)", reasons["g/s/a"])
+        self.assertEqual(reasons["g/s/b"], "the file's version mark 9-0123abcd is not from this store")
+        self.assertEqual(reasons["g/s/c"], "edited in the file from version 2, and changed in the store since")
+        self.assertEqual(reasons["g/s/d"], "the file's version mark 1-0123abcd is not from this store")
+        self.assertEqual(client.request.call_count, 2)        # only the marks that could be this store's are looked up
+
 
 class BusyTest(unittest.TestCase):
     """§5, §9: 503 busy is tried again after the wait Retry-After asks for (1 to 5 s), BUSY_RETRIES times."""
@@ -385,7 +479,8 @@ class ReportTest(unittest.TestCase):
         self.assertNotIn("dry run", self.lines())
         stopped = self.lines(stopped=True, documents__conflicts=[{"path": "g/s/a", "current": {"version": 2}}])
         self.assertIn("stopped and wrote nothing", stopped)
-        self.assertIn("  g/s/a: version 2", stopped)
+        self.assertIn("  g/s/a: edited in the file or without an etag, and the store has changed; now version 2",
+                      stopped)
 
     def test_a_malformed_report(self):
         for bad in ([], {"collections": {}}, dict(REPORT, documents=dict(REPORT["documents"], created="x")),

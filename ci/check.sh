@@ -4,9 +4,13 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
+# CI's setup-python provides `python`; some machines have only `python3`.
+PYTHON=python
+command -v python >/dev/null 2>&1 || PYTHON=python3
+
 status=0
 if [ -d tests ]; then
-  python -m unittest discover -s tests -v || status=1
+  "$PYTHON" -m unittest discover -s tests -v || status=1
 else
   echo "check: no tests/ folder yet"
 fi

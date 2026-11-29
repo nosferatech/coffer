@@ -16,7 +16,7 @@ tool come in the next steps.
 ## What it needs
 
 - Python 3.9 or later, with the two packages in `requirements.txt` (`psycopg` and `psycopg-pool`, pinned with hashes).
-- Postgres 15 or later (tested on 16 and 18), a database, and two roles in it:
+- Postgres 15 or later (tested on 16 and 18), a database whose encoding is `UTF8`, and two roles in it:
   - an **owner**, who owns the database and runs the migrations;
   - the **service login**, which the service connects as. It gets exactly the rights of `db/grants.sql` (design.md
     §7): it can add rows and change two columns, and never delete or rewrite anything. Give it nothing else. The
@@ -34,7 +34,7 @@ As a Postgres superuser, once, in this order:
 
 ```sql
 create role coffer_owner login;
-create database coffer owner coffer_owner;
+create database coffer owner coffer_owner encoding 'UTF8' locale 'C' template template0;
 \c coffer
 revoke create on schema public from public;
 create role coffer login;          -- the service login, made last
@@ -67,8 +67,9 @@ python3 migrate.py "host=localhost dbname=coffer user=coffer_owner" --grant coff
 ```
 
 `migrate.py` needs only the standard library and `psql` (from `$PSQL` or the `PATH`). It checks the schema `public`
-first (above), and refuses while another session is still creating something in `public`, or when it is not run by the
-database's owner (it then says to run it as the owner). Each migration runs in one transaction together with the row that records it, an applied migration that has changed since is refused, and the
+first (above), and refuses a database whose encoding is not `UTF8`, or a run by a role other than the database's owner
+(it then says to run it as the owner). Every script it runs uses the `search_path` `pg_catalog, pg_temp` and names
+Coffer's objects in full, so nothing another role puts in `public` can be picked up by it. Each migration runs in one transaction together with the row that records it, an applied migration that has changed since is refused, and the
 grants leave the login with exactly the rights of `db/grants.sql`, taking back anything else it held on the three
 tables and refusing a login that could reach more.
 
@@ -92,8 +93,8 @@ does a connection string with a password in it.
 | `listen_address` | yes | | address to listen on |
 | `listen_port` | yes | | port to listen on (0 picks a free one, which the start-up log line names) |
 | `serves_admin` | yes | | `true` on the admin instance, `false` on a public one, which answers any token with the `admin` scope with 403 `admin_not_served` (design.md §8). No default, so a public instance never serves admin by omission |
-| `max_document_bytes` | no | 262144 (256 KiB) | largest document, counting each number written out in full (design.md §2, §5); also the largest body of creating a collection |
-| `max_restore_bytes` | no | 16777216 (16 MiB) | largest restore file (§5, step 4), and the most a listing with `expand=1` may return |
+| `max_document_bytes` | no | 262144 (256 KiB) | largest document, both as sent and as stored (design.md §2, §5); also the largest body of creating a collection |
+| `max_restore_bytes` | no | 16777216 (16 MiB) | largest restore file (§5, step 4), and the largest listing answer |
 | `writes_per_minute` | no | 30 | writes a non-admin token may make in any 60 seconds, counted per instance in memory (§5) |
 | `max_database_bytes` | no | 1073741824 (1 GiB) | database size above which calls that add a row get 507, admin included; measured at most once a minute (§5) |
 | `pool_size` | no | 8 | database connections the service keeps open at most |
@@ -162,7 +163,8 @@ What a client must handle:
   JSON, not the `ETag` header, which a proxy may rewrite.
 - **Coffer keeps the value, not the text** (design.md §2): key order and spacing come back in the store's own form,
   so compare documents as values. A document must be a JSON object: no key twice, no `\u0000`, nesting at most 100
-  deep, and at most 256 KiB, counting each number written out in full.
+  deep, and at most 256 KiB both as sent and as stored (with the store's spacing, and each number written out in
+  full). Send compact UTF-8; what a read returns can always be sent back as it is.
 - **404 says why**: `not_found`, `deleted` (with the tombstone's `version` and `etag`; `If-None-Match: *` creates the
   document again), or `collection_dropped`.
 - **A token without the scope gets 403 `forbidden`** whether or not anything is at the path.

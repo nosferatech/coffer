@@ -9,9 +9,9 @@ Coffer is a small versioned JSON document store: an HTTP service in front of Pos
 It is meant for small datasets that several people and programs edit, and that must have exactly one home.
 
 **Status: being built.** The design is in [`docs/design.md`](docs/design.md); its section 12 says what works today.
-Steps 1 and 2 are built: the service checks tokens, and stores collections and versioned documents with the version
-check and the limits of design.md §5. Minting tokens over the API, backup and restore, and the `coffer` command line
-tool come in the next steps.
+Steps 1 to 3 are built: the service checks tokens, stores collections and versioned documents with the version check
+and the limits of design.md §5, and mints, lists and revokes tokens over the API. Backup and restore, and the `coffer`
+command line tool, come in the next step.
 
 ## What it needs
 
@@ -65,6 +65,20 @@ Then, as the owner, apply the migrations and the grants (again after every upgra
 ```sh
 python3 migrate.py "host=localhost dbname=coffer user=coffer_owner" --grant coffer
 ```
+
+**Who may run `migrate.py`: the database's owner**, reached in one of three ways:
+
+- the owner's own login, as above;
+- a superuser session that sets its role to the owner, for example
+  `python3 migrate.py "host=localhost dbname=coffer user=postgres options='-c role=coffer_owner'" --grant coffer`;
+- a login that is a member of the owner **without inherited rights**, with the same `options='-c role=coffer_owner'`.
+  Grant the membership as `grant coffer_owner to alice with inherit false` (on Postgres 15, where a grant has no
+  `inherit` option, make the member `alter role alice noinherit`).
+
+A member that inherits the owner's rights is refused: through the owner it can create objects in `public` that are
+its own, which is exactly what the check of `public` below forbids. The refusal names the membership and says to grant
+it with `inherit false` and set the role; revoking `CREATE` from the member would not help, since the right comes
+from the owner.
 
 `migrate.py` needs only the standard library and `psql` (from `$PSQL` or the `PATH`). It checks the schema `public`
 first (above), and refuses a database whose encoding is not `UTF8`, or a run by a role other than the database's owner
@@ -131,6 +145,19 @@ In front of a public instance put a reverse proxy (design.md §8) that:
 
 Back the database up as well.
 
+## Two instances: keeping admin off the internet
+
+Run the same program twice against the same database (design.md §8), each with its own settings file:
+
+- the **admin instance**, `"serves_admin": true`, listening only on a private address (or `127.0.0.1`);
+- the **public instance**, `"serves_admin": false`, behind the reverse proxy. It answers any token holding `admin`
+  with 403 `admin_not_served`, on every call, the token calls included; everything a `mint`, `write` or `read` token
+  may do works there.
+
+Mint tokens with an admin token on the admin instance; they work on the public one within their scopes, and a `mint`
+token made there can mint, list and revoke its own tokens on the public one. The write limit is counted in each
+instance separately.
+
 ## Using it: collections and documents
 
 The whole API is in design.md §5; this is what a client author needs first. Every call sends
@@ -175,6 +202,49 @@ What a client must handle:
   token's writes a minute (every write request counts, refused ones too), and 507 `database_full` when the database
   has passed its size limit.
 - **History is paged**, newest first: follow `next` with `?before=<next>`.
+- **Who wrote a version**: `writer` is the writing token's label, chosen by whoever minted it and not verified;
+  `writer_id` is the token's id (`null` for a version no token wrote, such as one a restore loads).
+
+## Using it: tokens
+
+An admin, or a token with a `mint:<path>` scope, makes other tokens (design.md §3). The secret is in the mint answer
+only, once: keep it then.
+
+```sh
+# An admin makes an organiser's token that may change games/sheets and mint tokens for it, valid until a date.
+curl -X POST -H "Authorization: Bearer $ADMIN" \
+     -d '{"label": "Organiser", "scopes": ["write:games/sheets", "mint:games/sheets"], "expires": "2027-06-30T00:00:00Z"}' \
+     http://localhost:8080/v1/tokens
+# The organiser makes a member's token for one document (201, with "token": the secret).
+curl -X POST -H "Authorization: Bearer $ORGANISER" \
+     -d '{"label": "Sheet of alice", "scopes": ["write:games/sheets/alice"]}' http://localhost:8080/v1/tokens
+# List the tokens it may see (newest first; follow "next" with ?before=<next>), and revoke one by its id.
+curl -H "Authorization: Bearer $ORGANISER" 'http://localhost:8080/v1/tokens?limit=50'
+curl -X DELETE -H "Authorization: Bearer $ORGANISER" http://localhost:8080/v1/tokens/0123456789abcdef
+```
+
+What a client must handle:
+
+- **A token is never stronger than its minter.** A `mint:<path>` token mints only `read:` or `write:` scopes at or below
+  `<path>` that it holds itself; only an admin mints `admin` or `mint:`. Asking for anything else is 403 `forbidden`
+  for the whole request. A label has 1 to 200 characters, without control or invisible format characters (such as
+  bidirectional overrides or zero-width spaces); a token holds 1 to 32 distinct scopes.
+- **A label is not proof of who wrote.** Whoever mints a token chooses its label, so a `mint` token can label a child
+  "Operator". Every version also carries `writer_id`, the writing token's id, which is what identifies it; look it up
+  in the token list.
+- **Read `expires` from the answer; do not assume the one you asked for.** A minted token expires no later than its
+  minter, an admin minter included, and when you ask for no expiry it gets the minter's: an admin token that expires
+  in a day mints only tokens that expire within that day. An admin token without expiry mints tokens without expiry.
+  An expiry is an RFC 3339 time with its zone (`2027-06-30T00:00:00Z`); one in the past, or a leap second, is 400.
+- **A minted token lives only as long as its minter.** Revoking a `mint` token, or its expiry, ends every token it
+  minted at once; replacing it means minting them again. A token an admin minted does not depend on that admin token's
+  revocation (only its expiry was capped by the admin's when it was minted).
+- **Listing and revoking.** A `mint` token sees and revokes only the tokens it minted, an admin all of them. Each entry
+  has the id, label, scopes, minter, `created_at`, the effective `expires`, `revoked_at` and `active` (whether the
+  token works now). Revoking a token you may not see, and an id that does not exist, both answer 404; revoking twice
+  answers 200 with the first time.
+- **Limits.** A mint counts toward the token's writes a minute and gets 507 when the database is full; listing and
+  revoking do neither, so a leaked token can always be revoked.
 
 An operator whose database has passed `max_database_bytes` makes room as design.md §5 says: revoke the token that
 caused it, delete its `versions` rows in SQL as the owner, and run `VACUUM FULL` on `versions`. The service measures
@@ -189,10 +259,10 @@ On the server, with the service's own settings file:
 ```
 
 It connects as the service login (which may add rows to `tokens`), so it needs nothing the service does not, and it
-first makes the same check of the login as the service's start. Until step 3 adds minting over the API, a token with
-narrower scopes is made the same way only in the tests (`tests/harness.py`). It prints the token's secret once, alone on standard output, and the token's id on standard error. Only the secret's
-SHA-256 hash is stored, so a secret that is lost cannot be shown again: run the command again for a new admin token.
-Every token after the first is meant to be minted over the API (step 3 of design.md §12).
+first makes the same check of the login as the service's start. It prints the token's secret once, alone on standard
+output, and the token's id on standard error. Only the secret's SHA-256 hash is stored, so a secret that is lost cannot
+be shown again: run the command again for a new admin token (also after revoking the last one over the API). Every
+other token is minted over the API (above), and the mint call makes its secret with the same code as this command.
 
 ## Tests
 

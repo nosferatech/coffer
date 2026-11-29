@@ -46,6 +46,7 @@ REQUEST_DEADLINE = 30.0   # seconds the whole request may take to arrive
 DRAIN_SECONDS = 2.0       # how long a closing connection reads away what the client still sends
 GRACE = 30.0
 START_WAIT = 30.0         # seconds the start waits for the database, to check the login's rights
+STATEMENT_TIMEOUT = "10s"  # how long one statement of a request may run, lock waits included (every call alike)
 
 
 def log_line(method: Optional[str], trace: Trace, status: "int | str", started: float) -> None:
@@ -279,7 +280,7 @@ def prepare_session(conn: Any) -> None:
     runs too long, and ends a transaction left open."""
     conn.execute("set search_path = public, pg_temp")
     conn.execute("set client_encoding = 'UTF8'")
-    conn.execute("set statement_timeout = '10s'")
+    conn.execute("select set_config('statement_timeout', %s, false)", (STATEMENT_TIMEOUT,))
     conn.execute("set idle_in_transaction_session_timeout = '15s'")
 
 

@@ -128,5 +128,61 @@ class CoversTest(unittest.TestCase):
             covers(["admin"], "delete", "games")
 
 
+class MayMintTest(unittest.TestCase):
+    """§3: "A token with mint:<path> can mint a token whose scopes are read:<q> or write:<q>, where <q> is at or below
+    <path> and the minting token itself holds that scope ... It can never mint admin or mint ... Only an admin mints
+    those." """
+
+    ORGANISER = ["write:games/sheets", "mint:games/sheets"]
+
+    def test_the_organiser_mints_read_and_write_at_or_below_its_path(self):
+        for scope in ("read:games/sheets", "write:games/sheets", "read:games/sheets/alice",
+                      "write:games/sheets/alice", "write:games/sheets/a/b"):
+            with self.subTest(scope=scope):
+                self.assertTrue(scopes.may_mint(self.ORGANISER, scope))
+
+    def test_never_admin_or_mint_and_never_wider_or_beside(self):
+        for scope in ("admin", "mint:games/sheets", "mint:games/sheets/alice", "read:games", "write:games",
+                      "read:games/sheets-old", "write:games/sheets-old/alice", "read:games/sheet",
+                      "read:games/notes", "read:other", "write:gamesx/sheets"):
+            with self.subTest(scope=scope):
+                self.assertFalse(scopes.may_mint(self.ORGANISER, scope))
+
+    def test_the_minter_must_hold_the_scope_itself(self):
+        # Its mint path is wider than its own scopes: it mints only where both reach.
+        narrow = ["mint:games", "write:games/sheets", "read:games/notes"]
+        self.assertTrue(scopes.may_mint(narrow, "write:games/sheets/alice"))
+        self.assertTrue(scopes.may_mint(narrow, "read:games/sheets"))
+        self.assertTrue(scopes.may_mint(narrow, "read:games/notes/x"))
+        self.assertFalse(scopes.may_mint(narrow, "write:games/notes/x"))     # it may only read there
+        self.assertFalse(scopes.may_mint(narrow, "read:games/other"))
+        self.assertFalse(scopes.may_mint(narrow, "read:games"))
+        # Its scopes are wider than its mint path: it mints only below the mint path.
+        wide = ["write:games", "mint:games/sheets"]
+        self.assertTrue(scopes.may_mint(wide, "write:games/sheets/alice"))
+        self.assertFalse(scopes.may_mint(wide, "write:games/notes"))
+        self.assertFalse(scopes.may_mint(wide, "read:games"))
+        # Mint alone mints nothing; read and write alone mint nothing.
+        self.assertFalse(scopes.may_mint(["mint:games"], "read:games/x"))
+        self.assertFalse(scopes.may_mint(["write:games"], "read:games/x"))
+
+    def test_an_admin_mints_every_valid_scope_and_nothing_invalid(self):
+        for scope in ("admin", "mint:games", "write:anything/at/all", "read:x"):
+            with self.subTest(scope=scope):
+                self.assertTrue(scopes.may_mint(["admin"], scope))
+        for scope in ("Admin", "read:", "read:Games", "delete:games", None):
+            with self.subTest(scope=scope):
+                self.assertFalse(scopes.may_mint(["admin"], scope))
+                self.assertFalse(scopes.may_mint(self.ORGANISER, scope))
+
+    def test_which_tokens_may_call_the_token_calls_at_all(self):
+        # §5: POST, GET and DELETE /v1/tokens need "admin, or mint".
+        self.assertTrue(scopes.may_mint_at_all(["admin"]))
+        self.assertTrue(scopes.may_mint_at_all(["read:x", "mint:games"]))
+        for held in ([], ["read:games"], ["write:games"], ["mint:"], ["Mint:games"], ["mintx:games"]):
+            with self.subTest(held=held):
+                self.assertFalse(scopes.may_mint_at_all(held))
+
+
 if __name__ == "__main__":
     unittest.main()

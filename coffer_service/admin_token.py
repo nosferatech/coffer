@@ -8,7 +8,7 @@ token's secret once, alone on standard output, and its id on standard error. The
 shown again.
 
 It is meant for the first admin token, and works again later (for example when every admin token is lost): each run
-makes one more admin token. Revoke one you no longer need (step 3 of §12 adds revoking over the API).
+makes one more admin token. Revoke one you no longer need with DELETE /v1/tokens/<id> (§5).
 """
 from __future__ import annotations
 

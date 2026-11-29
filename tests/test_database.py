@@ -267,6 +267,22 @@ class GrantsTest(DbTestCase):
         self.assertEqual(self.as_owner("select body::text, writer from versions"), [("{}", "w")])
         self.assertEqual(self.as_owner("select scopes from tokens"), [(["admin"],)])
 
+    def test_what_minting_and_revoking_need_is_within_the_grants(self):
+        # Step 3 (§3, §5): the mint locks its minter's chain FOR SHARE, which Postgres allows to a role that may
+        # update one column of the table; a revocation updates revoked_at alone. Neither needs another right.
+        with psycopg.connect(self.service_dsn) as conn:
+            conn.execute("select id from tokens where id = any(%s) order by id for share", (["0123456789abcdef"],))
+            conn.execute("select 1 from tokens where id = '0123456789abcdef' for no key update")
+            conn.execute("update tokens set revoked_at = clock_timestamp() "
+                         "where id = '0123456789abcdef' and revoked_at is null and minted_by is null")
+            conn.rollback()
+        # The same lock on versions, where the login may update nothing, is refused: the grant is what allows it.
+        for sql in ("select path from versions for share", "select path from versions for no key update",
+                    "select path from versions for update"):
+            with self.subTest(sql=sql):
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    self.as_service(sql)
+
     def test_running_the_grants_again_takes_back_an_extra_right(self):
         # "the login holds exactly these grants": the file is safe to run again and leaves nothing extra.
         self.as_owner(f"grant delete on versions to {SERVICE}")
@@ -606,6 +622,81 @@ class SuperuserAdviceTest(EmptyDatabase):
         with self.assertRaisesRegex(SqlError, f"can create in the schema public: {login}. Revoke CREATE on public "
                                               "from them first"):
             migrate.migrate(self.owner_dsn)
+
+
+class OwnerRoleTest(EmptyDatabase):
+    """Who may run migrate.py (README, "Preparing the database"): the database's owner, reached directly, by a
+    superuser session that does SET ROLE to the owner, or by a login that is a member of the owner without inherited
+    rights. A member that inherits the owner's rights is refused, because it can create objects in public that are
+    its own; the refusal names that membership and how to fix it, not a revoke of CREATE."""
+
+    def member(self, inherit: bool) -> str:
+        name = "t_" + uuid.uuid4().hex[:10]
+        self.cluster.sql("postgres", f"create role {name} login")
+        self.addCleanup(self.cluster.sql, "postgres", f"drop role {name}")
+        self.cluster.sql("postgres", f"grant {OWNER} to {name} with inherit {'true' if inherit else 'false'}")
+        self.addCleanup(self.cluster.sql, "postgres", f"revoke {OWNER} from {name}")
+        return name
+
+    def as_owner_through(self, login: str) -> str:
+        return self.cluster.dsn(self.dbname, login) + f" options='-c role={OWNER}'"
+
+    def test_a_superuser_session_that_sets_its_role_to_the_owner_may_run_it(self):
+        self.assertEqual(migrate.migrate(self.as_owner_through("postgres")),
+                         ["0001_tables.sql", "0002_login_check.sql"])
+        migrate.grant(self.as_owner_through("postgres"), SERVICE)
+        self.assertEqual(self.as_owner("select tableowner from pg_tables where tablename = 'tokens'"), [(OWNER,)])
+
+    def test_a_member_of_the_owner_without_inherited_rights_may_run_it_through_set_role(self):
+        login = self.member(inherit=False)
+        migrate.migrate(self.as_owner_through(login))
+        migrate.grant(self.as_owner_through(login), SERVICE)
+        self.assertEqual(self.as_owner("select tableowner from pg_tables where tablename = 'tokens'"), [(OWNER,)])
+
+    def test_a_member_that_inherits_the_owners_rights_is_told_to_change_the_membership(self):
+        login = self.member(inherit=True)
+        with self.assertRaises(SqlError) as caught:
+            migrate.migrate(self.as_owner_through(login))
+        message = str(caught.exception)
+        self.assertIn(f"{login} can create in the schema public through its membership in {OWNER}", message)
+        self.assertIn(f"grant {OWNER} to {login} with inherit false", message)
+        self.assertIn(f"set role {OWNER}", message)
+        self.assertNotIn("Revoke CREATE", message)
+        self.assertEqual(self.as_owner("select to_regclass('public.tokens')"), [(None,)])
+        # The advice, followed, works.
+        self.cluster.sql("postgres", f"grant {OWNER} to {login} with inherit false")
+        migrate.migrate(self.as_owner_through(login))
+
+    def test_a_role_with_create_of_its_own_still_gets_the_advice_to_revoke(self):
+        # Two roles: a member that inherits gets the membership advice only; another role that holds CREATE itself
+        # gets the advice to revoke only.
+        login = self.member(inherit=True)
+        other = "t_" + uuid.uuid4().hex[:10]
+        self.cluster.sql("postgres", f"create role {other} login")
+        self.addCleanup(self.cluster.sql, "postgres", f"drop role {other}")
+        self.addCleanup(self.cluster.sql, self.dbname, f"revoke create on schema public from {other}")
+        self.as_owner(f"grant create on schema public to {other}")
+        with self.assertRaises(SqlError) as caught:
+            migrate.migrate(self.owner_dsn)
+        message = str(caught.exception)
+        self.assertIn(f"can create in the schema public: {other}. Revoke CREATE on public from them first", message)
+        self.assertIn(f"{login} can create in the schema public through its membership in {OWNER}", message)
+        self.assertNotIn(f"public: {login}", message)
+
+    def test_a_member_that_also_holds_create_itself_gets_both_pieces_of_advice_at_once(self):
+        # One role that both inherits the owner's rights and was granted CREATE itself: one message names both, so
+        # the operator is not sent round twice.
+        login = self.member(inherit=True)
+        self.addCleanup(self.cluster.sql, self.dbname, f"revoke create on schema public from {login}")
+        self.as_owner(f"grant create on schema public to {login}")
+        with self.assertRaises(SqlError) as caught:
+            migrate.migrate(self.as_owner_through(login))
+        message = str(caught.exception)
+        self.assertIn(f"can create in the schema public: {login}. Revoke CREATE on public from them first", message)
+        self.assertIn(f"{login} can create in the schema public through its membership in {OWNER}", message)
+        self.as_owner(f"revoke create on schema public from {login}")
+        self.cluster.sql("postgres", f"grant {OWNER} to {login} with inherit false")
+        migrate.migrate(self.as_owner_through(login))                   # both followed: it runs
 
 
 class MigrationNamesTest(EmptyDatabase):

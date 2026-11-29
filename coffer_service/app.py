@@ -4,11 +4,11 @@ The checks run in the order of design.md §5, so an answer never tells a caller 
 1. the route and method (404, 405);
 2. the path's syntax and the query's (400);
 3. the token (401), and whether this instance serves it (403 `admin_not_served`, §8);
-4. the scope, from the address (403 `forbidden`);
+4. the scope, from the address (403 `forbidden`); for the token calls, `admin` or any `mint:` scope;
 5. the limits (411, 413, 429, 507);
 6. the body's syntax and the conditional headers (400; 413 for a document whose numbers, written out in full, pass
    the limit);
-7. (the scope from the body: restore and mint, steps 3 and 4 of §12);
+7. the scope from the body: for a mint, every scope asked for (403 `forbidden`; restore comes in step 4 of §12);
 8. whether the collection exists and is not dropped, and for a read or a delete whether the document does (404);
 9. the version check (428, then 412).
 Steps 8 and 9 are in `store`; the rest is here.
@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 import re
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import parse_qsl
 
@@ -33,6 +33,7 @@ from .settings import Settings
 log = logging.getLogger("coffer")
 
 ADMIN = "admin"                   # a route's scope: the token must hold `admin`
+MINTER = "minter"                 # a route's scope: the token must hold `admin` or a `mint:` scope (the token calls)
 MAX_HISTORY_PAGE, HISTORY_PAGE = 1000, 100
 MAX_VERSION = 2 ** 31 - 1         # the versions.version column is an integer
 FORBIDDEN = "this token's scopes do not allow this call on this path"
@@ -74,7 +75,8 @@ class Route:
     pattern: str                  # an exact path, or one holding `{path}` once
     handler: str                  # the App method that answers it
     needs_token: bool = True
-    scope: Optional[str] = None   # ADMIN, or scopes.READ or scopes.WRITE on the address's path; None for no scope
+    scope: Optional[str] = None   # ADMIN, MINTER, or scopes.READ or scopes.WRITE on the address's path; None: none
+    token_id: bool = False        # the `{path}` part is a token's id, not a path
     document: bool = False        # the path must be a document path (at least two segments)
     query: Tuple[str, ...] = ()   # the query parameters it takes; ("*",) ignores the query (step 1's calls)
     body: bool = False            # it reads a JSON body (and so needs Content-Length, §5)
@@ -104,11 +106,20 @@ ROUTES: List[Route] = [
     Route("POST", "/v1/collections", "create_collection", scope=ADMIN, body=True, adds_row=True),
     Route("POST", "/v1/collections/{path}/undrop", "undrop_collection", scope=ADMIN),
     Route("DELETE", "/v1/collections/{path}", "drop_collection", scope=ADMIN),
+    Route("POST", "/v1/tokens", "mint_token", scope=MINTER, body=True, adds_row=True, counts=True),
+    Route("GET", "/v1/tokens", "list_tokens", scope=MINTER, query=("limit", "before")),
+    Route("DELETE", "/v1/tokens/{path}", "revoke_token", scope=MINTER, token_id=True),
 ]
 
 _ETAG = re.compile(r"[1-9][0-9]{0,9}-[0-9a-f]{8}")
 _WHOLE = re.compile(r"[1-9][0-9]{0,9}")
 _LENGTH = re.compile(r"[0-9]{1,18}")
+# An expiry (RFC 3339): a date and a time with seconds, up to six digits of fraction, and a zone that must be given.
+_TIME = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,6}))?"
+                   r"(?:(Z)|([+-])([0-9]{2}):([0-9]{2}))")
+# The latest expiry taken: before the year 9999 ends anywhere, so that every time zone can still write it out.
+LATEST_EXPIRY = datetime(9999, 1, 1, tzinfo=timezone.utc)
+MINT_KEYS = {"label", "scopes", "expires"}
 
 
 def iso(moment: Optional[datetime]) -> Optional[str]:
@@ -126,8 +137,43 @@ class Call:
     path: str
     query: Dict[str, str]
     token: Optional[tokens.Token]
-    body: Any = None              # a document's text, or a parsed JSON object
+    body: Any = None              # a document's text, a parsed JSON object, or a MintRequest
     condition: Optional[store.Condition] = None
+    trace: Optional[Trace] = None
+
+
+@dataclass(frozen=True)
+class MintRequest:
+    """A mint body that passed step 6."""
+    label: str
+    scopes: Tuple[str, ...]
+    expires: Optional[datetime]
+
+
+def expiry(value: Any) -> datetime:
+    """An expiry asked for in a mint body: an RFC 3339 time with its zone (`Z` or `+hh:mm`), whole seconds or up to
+    six digits of fraction, no later than LATEST_EXPIRY; in UTC. 400 for anything else."""
+    m = _TIME.fullmatch(value) if isinstance(value, str) else None
+    if m is None:
+        raise bad_request("expires must be a time such as 2026-11-28T10:00:00Z, with its zone, or null")
+    year, month, day, hour, minute, second = (int(g) for g in m.groups()[:6])
+    if second == 60:
+        raise bad_request("expires may not fall on a leap second (seconds 00 to 59)")
+    fraction = int((m.group(7) or "0").ljust(6, "0"))
+    try:
+        if m.group(8):
+            zone = timezone.utc
+        else:
+            offset = timedelta(hours=int(m.group(10)), minutes=int(m.group(11)))
+            if int(m.group(11)) > 59:
+                raise ValueError("minutes")
+            zone = timezone(-offset if m.group(9) == "-" else offset)
+        moment = datetime(year, month, day, hour, minute, second, fraction, tzinfo=zone).astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        raise bad_request("expires is not a time that exists") from None
+    if moment >= LATEST_EXPIRY:
+        raise bad_request("expires must be before the year 9999")
+    return moment
 
 
 class App:
@@ -152,7 +198,8 @@ class App:
             token = self.authenticate(req, trace) if route.needs_token else None   # 3
             self.authorize(route, token, path)                                     # 4
             length = self.check_limits(route, req, token, trace)                   # 5
-            call = self.parse(route, req, path, query, token, length)              # 6
+            call = self.parse(route, req, path, query, token, length, trace)       # 6
+            self.authorize_body(route, call)                                       # 7
             handler: Callable[[Call], Response] = getattr(self, route.handler)
             return handler(call), trace                                            # 8, 9
         except ApiError as e:
@@ -192,7 +239,10 @@ class App:
     def check_address(route: Route, path: str, query: str) -> Dict[str, str]:
         """400 for a path that breaks §2's rules (a percent sign included), a document address whose path has one
         segment, or a query the route does not take: an unknown or repeated parameter, or a bad value."""
-        if "{path}" in route.pattern:
+        if route.token_id:
+            if not tokens.ID_FORM.fullmatch(path):
+                raise bad_request("a token's id is 16 lowercase hexadecimal digits")
+        elif "{path}" in route.pattern:
             if not scopes.valid_path(path):
                 raise bad_request("the path breaks the rules of a path: segments of a-z, 0-9, '-', '_' and '.', "
                                   "starting with a letter or digit, at most 64 characters each and 200 in all")
@@ -206,7 +256,10 @@ class App:
                 raise bad_request("this call does not take that query parameter")
             if name in out:
                 raise bad_request("a query parameter is given twice")
-            if name in ("version", "before", "limit"):
+            if name == "before" and route.handler == "list_tokens":
+                if not tokens.ID_FORM.fullmatch(value):
+                    raise bad_request("before must be a token's id, as next gives it")
+            elif name in ("version", "before", "limit"):
                 if not _WHOLE.fullmatch(value) or int(value) > MAX_VERSION:
                     raise bad_request(f"{name} must be a whole number from 1 to {MAX_VERSION}")
                 if name == "limit" and int(value) > MAX_HISTORY_PAGE:
@@ -267,6 +320,8 @@ class App:
         assert token is not None
         if route.scope == ADMIN:
             allowed = scopes.is_admin(token.scopes)
+        elif route.scope == MINTER:
+            allowed = scopes.may_mint_at_all(token.scopes)
         else:
             allowed = scopes.covers(token.scopes, route.scope, path)
         if not allowed:
@@ -310,7 +365,7 @@ class App:
     # -- 6: the body's syntax and the conditional headers ------------------------------------------------------
 
     def parse(self, route: Route, req: Request, path: str, query: Dict[str, str], token: Optional[tokens.Token],
-              length: int) -> Call:
+              length: int, trace: Optional[Trace] = None) -> Call:
         body: Any = None
         if route.body:
             raw = req.read_body(length)
@@ -323,10 +378,46 @@ class App:
                 raise ApiError(413, "too_large", str(e)) from None
             except values.Refused as e:
                 raise bad_request(str(e)) from None
+            if route.handler == "mint_token":
+                body = self.mint_request(body)
         condition = None
         if route.handler in ("put_document", "delete_document"):
             condition = self.condition(req, delete=route.handler == "delete_document")
-        return Call(req, path, query, token, body, condition)
+        return Call(req, path, query, token, body, condition, trace)
+
+    @staticmethod
+    def mint_request(body: Dict[str, Any]) -> "MintRequest":
+        """The mint body (§3, §5): `label` and `scopes`, and `expires` when one is asked for, nothing else. 400 for
+        an unknown key, a label that breaks §3's rules, a scope list that is empty, longer than MAX_SCOPES, holds
+        something that is not a valid scope or holds one scope twice, and an expiry that is not an RFC 3339 time
+        with its zone or is later than LATEST_EXPIRY. Who may mint these scopes is step 7's question."""
+        if not set(body) <= MINT_KEYS or not {"label", "scopes"} <= set(body):
+            raise bad_request('the body is {"label": "...", "scopes": [...]} with an optional "expires", and '
+                              "nothing else")
+        label, asked, expires = body["label"], body["scopes"], body.get("expires")
+        if not tokens.valid_label(label):
+            raise bad_request(f"label must have 1 to {tokens.MAX_LABEL} characters, no spaces around it, no control "
+                              "or format characters and no line separators")
+        if not isinstance(asked, list) or not 1 <= len(asked) <= tokens.MAX_SCOPES:
+            raise bad_request(f"scopes must be a list of 1 to {tokens.MAX_SCOPES} scopes")
+        if not all(isinstance(s, str) and scopes.valid_scope(s) for s in asked):
+            raise bad_request("every scope must be admin, or read:, write: or mint: followed by a valid path")
+        if len(set(asked)) != len(asked):
+            raise bad_request("scopes holds a scope twice")
+        return MintRequest(label, tuple(asked), None if expires is None else expiry(expires))
+
+    # -- 7: the scope from the body ----------------------------------------------------------------------------
+
+    @staticmethod
+    def authorize_body(route: Route, call: Call) -> None:
+        """403 `forbidden` when a mint asks for a scope its token may not mint (§3): judged from the token's scopes
+        and the body alone, never from anything stored, so the answer is the same, byte for byte, as step 4's and
+        whatever is or is not at the paths."""
+        if route.handler != "mint_token":
+            return
+        assert call.token is not None
+        if not all(scopes.may_mint(call.token.scopes, s) for s in call.body.scopes):
+            raise ApiError(403, "forbidden", FORBIDDEN)
 
     @staticmethod
     def condition(req: Request, delete: bool) -> Optional[store.Condition]:
@@ -445,6 +536,47 @@ class App:
             raise bad_request("path breaks the rules of a path")
         with self.pool.connection() as conn:
             return Response(201, store.create(conn, path))
+
+    def mint_token(self, call: Call) -> Response:
+        """A new token, minted by the calling one; the answer carries its secret, the one time it is shown (§3)."""
+        token, asked = call.token, call.body
+        assert token is not None
+        with self.pool.connection() as conn:
+            try:
+                minted = tokens.mint(conn, token.id, asked.label, list(asked.scopes), asked.expires)
+            except tokens.PastExpiry as e:
+                raise bad_request(str(e)) from None
+            except tokens.NeverAccepted:
+                # A token the token check would refuse is not minted (§3): the caller may not mint it.
+                raise ApiError(403, "forbidden", FORBIDDEN) from None
+        if isinstance(minted, tokens.Refused):
+            # The minter was revoked or expired between the token check and the mint (§3): it is no longer good.
+            if call.trace is not None:
+                call.trace.refused = minted.reason
+            raise self._unauthorized(minted.reason)
+        return Response(201, minted)
+
+    def list_tokens(self, call: Call) -> Response:
+        """The tokens the calling one may see, newest first, a page at a time (§3, §5)."""
+        token = call.token
+        assert token is not None
+        limit = int(call.query.get("limit", HISTORY_PAGE))
+        with self.pool.connection() as conn:
+            try:
+                page, following = tokens.listing(conn, token, limit, call.query.get("before"))
+            except tokens.BadCursor as e:
+                raise bad_request(str(e)) from None
+        return Response(200, {"tokens": page, "next": following})
+
+    def revoke_token(self, call: Call) -> Response:
+        """Revoke a token the calling one may see (§3); 404 `not_found` alike for another's token and for none."""
+        token = call.token
+        assert token is not None
+        with self.pool.connection() as conn:
+            revoked = tokens.revoke(conn, token, call.path)
+        if revoked is None:
+            raise ApiError(404, "not_found", "there is no such token among those this token may revoke")
+        return Response(200, revoked)
 
     def drop_collection(self, call: Call) -> Response:
         with self.pool.connection() as conn:

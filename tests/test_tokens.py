@@ -108,6 +108,23 @@ class JudgeTest(unittest.TestCase):
         reader = row("r", ("read:games",), minted_by="a", revoked_at=PAST)
         self.assertRefused(judge([row("t", minted_by="r"), reader, ADMIN], NOW), tokens.MINTER_REVOKED)
 
+    def test_a_refused_token_still_carries_its_effective_expiry(self):
+        # A listing shows the effective expiry of every token, refused ones too, from this one judgement (§5).
+        minter = row("m", ("mint:games",), minted_by="a", expires_at=FUTURE, revoked_at=PAST)
+        self.assertEqual(judge([row("t", minted_by="m", expires_at=LATER), minter, ADMIN], NOW),
+                         Refused(tokens.MINTER_REVOKED, row("t", minted_by="m", expires_at=LATER), FUTURE))
+        revoked = row("t", minted_by="m", expires_at=LATER, revoked_at=PAST)
+        self.assertEqual(judge([revoked, minter, ADMIN], NOW), Refused(tokens.REVOKED, revoked, FUTURE))
+        expired = row("t", expires_at=PAST)
+        self.assertEqual(judge([expired], NOW), Refused(tokens.EXPIRED, expired, PAST))
+
+    def test_the_first_reason_met_is_the_one_given(self):
+        gone = row("m", ("mint:games",), minted_by="a", revoked_at=PAST, expires_at=PAST)
+        self.assertRefused(judge([row("t", minted_by="m", revoked_at=PAST), gone, ADMIN], NOW), tokens.REVOKED)
+        self.assertRefused(judge([row("t", minted_by="m", expires_at=PAST), gone, ADMIN], NOW),
+                           tokens.MINTER_REVOKED)
+        self.assertRefused(judge([row("t", minted_by="m"), gone, row("x")], NOW), tokens.MINTER_REVOKED)
+
     def test_a_chain_that_does_not_reach_an_admin_or_a_server_made_token_is_refused(self):
         self.assertRefused(judge([row("t", minted_by="m")], NOW), tokens.BROKEN_CHAIN)
         self.assertRefused(judge([row("t", minted_by="m"), MINTER], NOW), tokens.BROKEN_CHAIN)
@@ -141,11 +158,18 @@ class StoredTokenTest(DbTestCase):
                               ("line\nbreak", ["admin"]), ("del\x7f", ["admin"]),
                               ("next\x85line", ["admin"]), ("csi\x9b", ["admin"]),    # C1 control characters
                               ("line\u2028separator", ["admin"]), ("para\u2029separator", ["admin"]),
-                              ("ok", []), ("ok", ["read:Games"]), ("ok", ["root"])):
+                              # Unicode format characters (category Cf): bidirectional overrides and isolates,
+                              # zero-width characters, the soft hyphen, the byte order mark.
+                              ("Operator\u202e", ["admin"]), ("\u2066Operator\u2069", ["admin"]),
+                              ("Oper\u200bator", ["admin"]), ("Oper\u200dator", ["admin"]),
+                              ("Oper\u00adator", ["admin"]), ("\ufeffOperator", ["admin"]),
+                              ("Oper\u200eator", ["admin"]), ("ok", []), ("ok", ["read:Games"]), ("ok", ["root"])):
             with self.subTest(label=label, scopes=scopes):
                 with self.assertRaises(ValueError):
                     self.make_token(scopes, label)
         self.make_token(["read:games", "write:games/sheets/alice"], "Zażółć gęślą jaźń " + "x" * 182)
+        for label in ("Alice's sheet", "Ελένη και Ζωή", "日本語のラベル", "Émile — page 2"):
+            self.assertTrue(tokens.valid_label(label), label)
         self.assertEqual(self.as_owner("select count(*) from tokens"), [(1,)])
 
 

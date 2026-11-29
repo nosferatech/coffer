@@ -70,6 +70,34 @@ def is_admin(scopes: Iterable[str]) -> bool:
     return ADMIN in scopes
 
 
+def may_mint_at_all(scopes: Iterable[str]) -> bool:
+    """True when the scopes include `admin` or at least one `mint:` scope: what the three token calls need from the
+    address alone (§5, step 4). Which scopes such a token may mint is `may_mint`'s question (step 7)."""
+    held = list(scopes)
+    return is_admin(held) or any((parse_scope(s) or ("", None))[0] == MINT for s in held)
+
+
+def may_mint(held: Iterable[str], scope: str) -> bool:
+    """True when a token holding `held` may mint a token with `scope` (§3: never stronger than itself).
+
+    An admin mints any valid scope, `admin` and `mint:` included. Any other token mints only `read:<q>` or
+    `write:<q>`, and only when its own scopes cover both `mint` and that very action on `<q>`: so `<q>` is at or below
+    one of its `mint:` paths, a whole segment at a time, and it holds the scope itself (its `write` covers `read`).
+    Nothing stored is looked at: a scope is about a path, whether or not a collection is there.
+    """
+    held = list(held)
+    parsed = parse_scope(scope)
+    if parsed is None:
+        return False
+    if is_admin(held):
+        return True
+    action, path = parsed
+    if action not in (READ, WRITE):
+        return False
+    assert path is not None
+    return covers(held, MINT, path) and covers(held, action, path)
+
+
 def covers(scopes: Iterable[str], action: str, path: str) -> bool:
     """True when the scopes together allow `action` (READ, WRITE or MINT) on `path`.
 

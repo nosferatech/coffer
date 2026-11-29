@@ -11,7 +11,9 @@
 -- and the grants run with the search_path pg_catalog, pg_temp and write every name in public in full.
 --
 -- When the role running it is not the database's owner (a superuser, say), the advice is to run it as the owner:
--- revoking the owner's CREATE, or giving the owner's objects to the role running it, would break the set-up.
+-- revoking the owner's CREATE, or giving the owner's objects to the role running it, would break the set-up. When a
+-- role can create in public because it is a member of the owner that inherits the owner's rights, the advice names
+-- that membership: hold it without inheriting and SET ROLE to the owner (a revoke of CREATE would not help).
 --
 -- The schema public itself belongs to pg_database_owner (Postgres 15 and later), whose one member is the database's
 -- owner; it counts as trusted when the database's owner is the role running this or a superuser.
@@ -28,6 +30,7 @@ declare
   pub oid := (select oid from pg_namespace where nspname = 'public');
   trusted oid[];
   found text;
+  members text;
   advice text;
 begin
   if pub is null then
@@ -65,12 +68,25 @@ begin
     raise exception 'every role (PUBLIC) can create in the schema public: run '
                     '"revoke create on schema public from public" first';
   end if;
-  select string_agg(rolname, ', ' order by rolname) into found
+  -- A role that inherits the owner's rights can create in public through that membership, which no revoke of
+  -- CREATE takes away: its advice is to hold the membership without inheriting, and to SET ROLE to the owner.
+  select string_agg(rolname, ', ' order by rolname)
+           filter (where oid = db_owner or not pg_has_role(oid, db_owner, 'USAGE')),
+         string_agg(format('%1$s can create in the schema public through its membership in %2$s, whose rights it '
+                           'inherits: grant it the membership without them (grant %2$s to %1$s with inherit false; '
+                           'on Postgres 15, alter role %1$s noinherit) and run this after set role %2$s, or run it '
+                           'as %2$s itself', rolname, pg_get_userbyid(db_owner)), '; ' order by rolname)
+           filter (where oid <> db_owner and pg_has_role(oid, db_owner, 'USAGE'))
+    into found, members
   from pg_roles
   where not (oid = any (trusted)) and has_schema_privilege(oid, pub, 'CREATE');
-  if found is not null then
-    raise exception 'roles other than % and superusers can create in the schema public: %. %', current_user, found,
-                    coalesce(advice || ' instead', 'Revoke CREATE on public from them first');
+  if found is not null or members is not null then
+    raise exception '%', concat_ws('. ',
+      case when found is not null then
+        format('roles other than %s and superusers can create in the schema public: %s. %s', current_user, found,
+               coalesce(advice || ' instead', 'Revoke CREATE on public from them first'))
+      end,
+      members);
   end if;
 end
 $check$;

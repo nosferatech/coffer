@@ -91,7 +91,7 @@ class DocumentSizeTest(DocsTestCase):
         self.assertIn(b'"error":"request_timeout"', answer)
 
     def test_numbers_count_at_their_written_out_length(self):
-        # §2 (ruling): "the bytes sent, with each number counted at its length written out in full".
+        # §2: a document fits the limit as sent and as stored, with "each number written out in full".
         status, _, body = self.put("games/a", '{"n": 1e2000}', create=True)            # 13 bytes, 2001 digits
         self.assertEqual((status, body["error"]), (413, "too_large"))
         self.assertEqual(self.put("games/a", '{"n": 1.7976931348623157e308}', create=True)[0], 201)  # 309 digits
@@ -160,7 +160,7 @@ class RateLimitTest(DocsTestCase):
             self.assertEqual(self.put(f"games/{name}", {}, token=self.writer, create=True)[0], 201)
 
     def test_reads_do_not_count_and_tokens_are_counted_apart(self):
-        _, other = self.make_token(["write:games"])
+        _, other = self.make_token(["write:games"], "Writer")        # the same label: tokens are told apart by id
         for name in ("a", "b", "c"):
             self.put(f"games/{name}", {}, token=self.writer, create=True)
         for _ in range(5):

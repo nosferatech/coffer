@@ -247,10 +247,13 @@ class BackupFolderTest(BackupTestCase):
 
     def test_a_file_equal_in_value_to_the_store_is_not_an_edit(self):
         self.coffer("backup", "games", "--dir", "snap")
-        self.write("snap/games/sheets/alice.json", '{"name":"Alice","hp":7}')
+        # The same change made in the file and in the store: the file differs from what coffer wrote, but nothing
+        # would be lost by writing the store's document over it.
+        self.put("games/sheets/alice", {"hp": 8, "name": "Alice"}, etag=self.etags["games/sheets/alice"])
+        self.write("snap/games/sheets/alice.json", '{"name":"Alice","hp":8.0}')
         ran = self.coffer("backup", "games", "--dir", "snap")
         self.assertIn("1 files written", ran.err)
-        self.assertEqual(self.read("snap", "games", "sheets", "alice.json"), b'{\n  "hp": 7,\n  "name": "Alice"\n}\n')
+        self.assertEqual(self.read("snap", "games", "sheets", "alice.json"), b'{\n  "hp": 8,\n  "name": "Alice"\n}\n')
 
     def test_an_interrupted_backup_is_completed_by_running_it_again(self):
         self.coffer("backup", "games", "--dir", "snap")
@@ -785,6 +788,7 @@ class RoundTripTest(BackupTestCase):
         self.assertIn("refreshed 6 files of snap from the store", ran.err)
         self.assertIn("left as they were, still holding their own content", ran.err)
         self.assertIn("    games/sheets/bob.json: --skip-existing left the document alone", ran.err)
+        self.assertEqual(ran.err.count("games/sheets/bob.json"), 1)
         self.assertNotIn("--replace", ran.err)
         self.assertNotIn("warning", ran.err)
         self.assertEqual(self.read("snap", "games", "sheets", "bob.json"), b'{"hp": 30}\n')    # the edit is kept
@@ -861,8 +865,9 @@ class FolderRestoreSendsOnlyWhatIsKnownTest(BackupTestCase):
         ran = self.coffer("restore", "--dir", "snap", "games/extra/x", "games/sheets", expect=EXIT["restore_stopped"])
         self.assertIn("collections missing (1)", ran.out)                 # named by a document only: not created
         self.assertNotIn("games/extra", self.collections())
-        ran = self.coffer("restore", "--dir", "snap", expect=EXIT["usage"])
-        self.assertIn("games/extra/x.json: its collection games/extra is not in the folder's index", ran.err)
+        for args in ([], ["games"]):                                      # a subtree names no unlisted collection
+            ran = self.coffer("restore", "--dir", "snap", *args, expect=EXIT["usage"])
+            self.assertIn("games/extra/x.json: its collection games/extra is not in the folder's index", ran.err)
         ran = self.coffer("restore", "--dir", "snap", "games/more")         # listed and named: created
         self.assertIn("collections created (1):\n  games/more", ran.out)
         ran = self.coffer("restore", "--dir", "snap", "games/extra")
@@ -890,15 +895,18 @@ class RefreshAgainstAStandInTest(CliTestCase):
             json.dump(index, f)
         return snap, index
 
-    def stand_in(self, body):
+    def stand_in(self, body, backup_status=200, also=None):
         report = json.loads(json.dumps(REPORT))
-        report["documents"]["updated"] = ["g/s/a"]
+        report["documents"]["updated"] = ["g/s/a"] + (["g/s/b"] if also is not None else [])
+        others = [dict(REFRESH_DOC, path="g/s/b", body=also)] if also is not None else []
 
         def answer(req):
             if req.path.startswith("/v1/restore"):
                 return json_answer(200, report)
+            if backup_status != 200:
+                return json_answer(backup_status, {"error": "unavailable", "message": "m"})
             return json_answer(200, {"format": "coffer-backup/1", "made_at": "2026-11-28T10:00:00Z", "collections": [
-                {"path": "g/s", "documents": [dict(REFRESH_DOC, body=body)]}]})
+                {"path": "g/s", "documents": [dict(REFRESH_DOC, body=body)] + others}]})
         server = FakeServer(self, answer)
         return {"COFFER_URL": f"http://127.0.0.1:{server.port}", "COFFER_TOKEN": self.admin}
 
@@ -918,6 +926,29 @@ class RefreshAgainstAStandInTest(CliTestCase):
         self.assertIn("the restore was applied\ndocuments updated (1):\n  g/s/a", ran.out)
         self.assertIn("the restore was applied, but the restored documents hold the token", ran.err)
         self.assertEqual(tree(snap)["g/s/a.json"], b'{"mine": 1}\n')
+
+    def test_a_refresh_that_fails_is_a_warning_and_the_restore_stands(self):
+        snap, index = self.folder()
+        ran = self.coffer("restore", "--dir", "snap", env=self.stand_in({"mine": 1}, backup_status=503))
+        self.assertIn("the restore was applied", ran.out)
+        self.assertIn("warning: the restore was applied, but the folder could not be refreshed", ran.err)
+        self.assertNotIn("--replace", ran.err)
+        self.assertEqual(tree(snap)["g/s/a.json"], b'{"mine": 1}\n')
+        os.chmod(os.path.join(snap, "g", "s"), 0o500)
+        self.addCleanup(os.chmod, os.path.join(snap, "g", "s"), 0o700)
+        ran = self.coffer("restore", "--dir", "snap", env=self.stand_in({"mine": 1}))
+        self.assertIn("warning: the restore was applied, but refreshing the folder stopped", ran.err)
+        self.assertEqual(tree(snap)["g/s/a.json"], b'{"mine": 1}\n')
+        self.assertEqual(json.loads(tree(snap)["coffer-backup.json"]), index)
+
+    def test_a_file_the_restore_did_not_send_is_never_touched(self):
+        snap, index = self.folder()
+        with open(os.path.join(snap, "g", "s", "b.json"), "w") as f:
+            f.write('{"draft":1}')
+        # A report that names more than was sent (only g/s/a, by its path) changes nothing about the other file.
+        self.coffer("restore", "--dir", "snap", "g/s/a", env=self.stand_in({"mine": 1}, also={"draft": 1}))
+        self.assertEqual(tree(snap)["g/s/b.json"], b'{"draft":1}')
+        self.assertNotIn("g/s/b", json.loads(tree(snap)["coffer-backup.json"])["documents"])
 
     def test_the_same_value_is_refreshed_into_the_tools_form(self):
         snap, _ = self.folder()

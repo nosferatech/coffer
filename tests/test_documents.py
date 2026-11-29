@@ -121,6 +121,7 @@ class VersionCheckTest(DocsTestCase):
         self.created("games/sheets/alice", {})
         status, _, body = self.put("games/sheets/alice", {}, headers={"If-Match": "*"})
         self.assertEqual((status, body["error"]), (400, "bad_request"))
+        self.assertIn("* is not taken", body["message"])
 
     def test_if_match_takes_the_etag_with_or_without_quotes_and_with_w(self):
         # §5: "If-Match accepts the etag with or without quotes and with a W/ prefix."

@@ -179,6 +179,27 @@ class DropRaceTest(RaceTestCase):
         self.assertEqual(self.as_owner("select v.written_at < c.dropped_at from versions v, collections c "
                                        "where v.version = 2"), [(True,)])
 
+    def test_a_drop_waiting_on_another_drop_then_sees_it(self):
+        # A drop reads the row FOR UPDATE and judges the row that read returned: of two drops at once, the second
+        # answers collection_dropped, as a drop of a dropped collection does (§5).
+        other = self.held()
+        other.execute("update collections set dropped_at = now() where path = 'games'")
+        q = self.in_thread(lambda: self.call("DELETE", "/v1/collections/games", token=self.admin))
+        self.wait_for_waiters(1)
+        other.commit()
+        status, _, body = self.result(q)
+        self.assertEqual((status, body["error"]), (404, "collection_dropped"))
+
+    def test_an_undrop_waiting_on_another_undrop_then_sees_it(self):
+        self.drop("games")
+        other = self.held()
+        other.execute("update collections set dropped_at = null where path = 'games'")
+        q = self.in_thread(lambda: self.call("POST", "/v1/collections/games/undrop", token=self.admin))
+        self.wait_for_waiters(1)
+        other.commit()
+        status, _, body = self.result(q)
+        self.assertEqual((status, body["error"]), (409, "not_dropped"))
+
     def test_writes_racing_drops_never_fail_and_never_land_in_a_dropped_collection(self):
         for r in range(15):
             etag = self.get("games/a")[2]["etag"]
@@ -222,6 +243,17 @@ class CreateRaceTest(RaceTestCase):
     def test_creations_of_unrelated_paths_both_go_in(self):
         answers = self.held_creations("games", "notes")
         self.assertEqual([a[0] for a in answers], [201, 201])
+
+    def test_a_creation_racing_a_row_inserted_in_sql_is_409(self):
+        # An admin's insert in SQL takes no advisory lock; the primary key then stops the second row, and the
+        # creation that loses answers 409, not 500.
+        other = self.held()
+        other.execute("insert into collections (path) values ('games')")
+        q = self.in_thread(lambda: self.create_answer("games"))
+        self.wait_for_waiters(1)
+        other.commit()
+        status, _, body = self.result(q)
+        self.assertEqual((status, body["error"], body["collection"]), (409, "collection_clash", "games"))
 
     def test_creations_racing_for_real_never_nest(self):
         for r in range(15):

@@ -199,8 +199,6 @@ class App:
                 raise bad_request("a document's path has at least two segments: its collection's and its own")
         if route.query == ("*",):
             return {}                 # health and whoami ignore their query, as in step 1
-        if query and not route.query:
-            raise bad_request("this call takes no query")
         out: Dict[str, str] = {}
         for name, value in parse_qsl(query, keep_blank_values=True):
             if name not in route.query:

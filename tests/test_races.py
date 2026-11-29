@@ -371,6 +371,42 @@ class TokenRaceTest(RaceTestCase):
                         self.assertEqual(self.call("GET", "/v1/whoami", token=body["token"])[0], 401)
                 self.assertEqual(self.mint(secret)[0], 401)
 
+    def test_a_revocation_never_waits_on_a_row_the_caller_may_not_see(self):
+        # The revocation's row lock applies whose-token-is-it before it locks: a row held by another session that
+        # the caller may not see is not waited for, so the 404 for it is the same answer, at once, as for an id
+        # that names no token. Waiting would tell existing ids apart (a slow 503 against a quick 404).
+        from test_minting import raw_answer
+        _, other_admin = self.make_token(["admin"], "Other operator")
+        other_admin_id = self.as_owner("select id from tokens where label = 'Other operator'")[0][0]
+        sibling_id, _ = self.make_token(["write:games", "mint:games"], "Sibling", minted_by=self.admin_id)
+        nephew_id, _ = self.make_token(["read:games/a"], "Sibling's child", minted_by=sibling_id)
+        child_id, _ = self.make_token(["read:games/a"], "Own child", minted_by=self.org_id)
+        hidden = {"an admin": other_admin_id, "a sibling": sibling_id, "a sibling's child": nephew_id,
+                  "its own minter": self.admin_id, "itself": self.org_id}
+        held = self.held()
+        held.execute("select 1 from tokens where id = any(%s) for update", (list(hidden.values()),))
+
+        def revoke_raw(token_id: str) -> bytes:
+            return raw_answer(self.port, (f"DELETE /v1/tokens/{token_id} HTTP/1.1\r\nHost: localhost\r\n"
+                                          f"Authorization: Bearer {self.org}\r\n\r\n").encode())
+        nobody = revoke_raw("0123456789abcdef")
+        self.assertIn(b" 404 ", nobody[:20])
+        for name, token_id in hidden.items():
+            with self.subTest(row=name):
+                self.assertEqual(revoke_raw(token_id), nobody)
+                # Answered while the other session still holds the row, and no request is left waiting on it.
+                self.assertEqual(held.info.transaction_status, psycopg.pq.TransactionStatus.INTRANS)
+                self.assertEqual(self.lock_waiters(), 0)
+        held.rollback()
+        self.assertEqual(self.as_owner("select count(*) from tokens where revoked_at is not null"), [(0,)])
+        # The guard lets the caller's own token through: a held row of its own child is waited for, then revoked.
+        held = self.held()
+        held.execute("select 1 from tokens where id = %s for update", (child_id,))
+        q = self.in_thread(lambda: self.revoke_call(self.org, child_id))
+        self.wait_for_waiters(1)
+        held.commit()
+        self.assertEqual(self.result(q)[0], 200)
+
     def test_a_token_minted_first_stops_the_moment_its_mint_minters_revocation_commits(self):
         status, _, minted = self.mint(self.org)
         self.assertEqual(status, 201)

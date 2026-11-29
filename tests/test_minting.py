@@ -169,6 +169,17 @@ class MintScopeTest(TokenCallsTestCase):
         self.assertTrue(body["active"])
         self.assertEqual(self.whoami(body["token"])[0], 200)
 
+    def test_the_depth_rule_comes_before_the_expiry_check(self):
+        # A minter whose tokens could never be accepted gets that answer (403), not a 400 about the expiry it asked.
+        prev, chain = None, []
+        for i in range(tokens.MAX_CHAIN + 1):
+            prev, secret = self.make_token(["write:games", "mint:games"], f"link {i}", minted_by=prev)
+            chain.append(secret)
+        status, _, body = self.mint(chain[-1], ["read:games/a"], expires="2000-01-01T00:00:00Z")
+        self.assertEqual((status, body["error"]), (403, "forbidden"))
+        status, _, body = self.mint(chain[-2], ["read:games/a"], expires="2000-01-01T00:00:00Z")
+        self.assertEqual((status, body["error"]), (400, "bad_request"))
+
     def test_tokens_without_admin_or_mint_cannot_use_the_token_calls(self):
         # §5: the three calls need "admin, or mint".
         _, reader = self.make_token(["read:games"])

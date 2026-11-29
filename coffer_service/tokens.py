@@ -282,6 +282,11 @@ def mint(conn, minter_id: str, label: str, scopes: List[str], asked: Optional[da
         verdict = judge(chain, now)
         if isinstance(verdict, Refused):
             return verdict
+        # The depth rule first, before anything about the expiry: what the token check will read for the new token is
+        # it and MAX_CHAIN minters. Judged here without an expiry, so only its chain can refuse it.
+        if isinstance(judge(([Row("", label, tuple(scopes), minter_id, None, None)] + chain)[:MAX_CHAIN + 1], now),
+                      Refused):
+            raise NeverAccepted("this token's chain of minters is too long for a token it mints to be accepted")
         expires = asked
         if verdict.expires is not None and (expires is None or expires > verdict.expires):
             expires = verdict.expires
@@ -289,9 +294,9 @@ def mint(conn, minter_id: str, label: str, scopes: List[str], asked: Optional[da
             raise PastExpiry("an expiry must be later than now")
         token_id, secret, created_at = insert(conn, label, scopes, expires, minter_id)
         new = Row(token_id, label, tuple(scopes), minter_id, expires, None)
-        child = judge(([new] + chain)[:MAX_CHAIN + 1], now)       # what the token check will read: MAX_CHAIN minters
+        child = judge(([new] + chain)[:MAX_CHAIN + 1], now)       # the answer's `active`, as the check will judge it
         if isinstance(child, Refused):
-            raise NeverAccepted("this token's chain of minters is too long for a token it mints to be accepted")
+            raise NeverAccepted("a token minted now could not be accepted")
     return {"id": token_id, "label": label, "scopes": list(scopes), "minted_by": minter_id,
             "created_at": store.iso(created_at), "expires": store.iso(expires), "revoked_at": None,
             "active": isinstance(child, Token), "token": secret}

@@ -205,7 +205,7 @@ Each document is in the shape of section 5. With `history=1` each document carri
 | Other content | Edited, and its etag names the store's newest version | A new version on top |
 | Other content, or a deleted document | Edited, and its etag names an older version; or its etag names no version of this store; or it has no etag | **A conflict. The whole restore stops and writes nothing**, with a report that names each such document |
 
-`skip_existing` leaves every existing document alone and counts none of them as a conflict. `force` writes the file's content on top of a conflicting document; the version it covers stays in history. A restore needs `write` on every document it touches.
+`skip_existing` leaves every existing document alone and counts none of them as a conflict. `force` writes the file's content on top of a conflicting document; the version it covers stays in history. A restore needs `write` on every document it touches. A restore ignores the file's `writer_id`, since an id from another store could name a different token here, or none: a version loaded by a restore has a null `writer_id` and keeps the file's `writer` label as text.
 
 *A backup with history (needs `admin`).* A backup with history is always available as a read-only copy. Loading one is specified here and not built yet (section 12); these are its rules:
 - A document that does not exist in the target is created with all its versions, keeping their numbers, etags, times and writers' labels. The tokens that wrote them need not exist in the target, so the label is kept as plain text.

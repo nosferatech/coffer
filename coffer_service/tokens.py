@@ -11,11 +11,13 @@ A token that depends on its minter stops working when the minter is revoked or e
 the earlier of its own and the minter's. The token check, the mint's second look at the minter and every entry of
 a token listing all ask `judge`.
 
-Minting (`mint`) runs in one transaction that locks the rows of the minter's chain FOR SHARE (allowed by the login's
-UPDATE right on `revoked_at`, nothing more), reads them again and judges the minter again at that statement's time.
-A revocation is an UPDATE of the row, which waits for that lock and is waited for by it; so a token is never minted
-by a minter whose revocation committed first. This matters for an admin minter: what it mints does not depend on it.
-Share locks never wait for each other, and a revocation locks one row only, so no two of these can deadlock.
+Minting (`mint`) runs in one transaction that locks FOR SHARE the rows of the minter's chain that it depends on (up
+to the first minter holding `admin`; allowed by the login's UPDATE right on `revoked_at`, nothing more), reads them
+again and judges the minter again at that statement's time. A revocation takes the row FOR NO KEY UPDATE, which
+waits for that lock and is waited for by it, and reads the clock only once it holds the row; so a token is never
+minted by a minter whose revocation committed first, and no token is dated after its minter's revocation. This
+matters for an admin minter: what it mints does not depend on its revocation. Share locks never wait for each other,
+and a revocation locks one row only, so no two of these can deadlock.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ import base64
 import hashlib
 import re
 import secrets
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -176,13 +179,18 @@ def check(conn, secret: str) -> "Token | Refused":
 
 
 def _breaks_a_line(ch: str) -> bool:
-    """A control character (C0, DEL or C1), or the line or paragraph separator: none belongs in a log line."""
+    """A control character (C0, DEL or C1), the line or paragraph separator, or a format character (Unicode
+    category Cf: the bidirectional overrides and isolates, zero-width characters, the soft hyphen, the byte order
+    mark): none belongs in a log line or in history, where a label is written, and a format character can make a
+    label read as another one."""
     code = ord(ch)
-    return code < 0x20 or 0x7f <= code < 0xa0 or ch in "  "
+    return (code < 0x20 or 0x7f <= code < 0xa0 or ch in "\u2028\u2029"
+            or unicodedata.category(ch) == "Cf")
 
 
 def valid_label(label: str) -> bool:
-    """1 to 200 characters, no spaces around it, no control characters, no line or paragraph separator."""
+    """1 to 200 characters, no spaces around it, no control or format characters, no line or paragraph separator
+    (§3). The one check of a label: the mint call and the admin token command both use it."""
     return (isinstance(label, str) and 1 <= len(label) <= MAX_LABEL and label.strip() == label
             and not any(_breaks_a_line(ch) for ch in label))
 
@@ -196,8 +204,8 @@ def insert(conn, label: str, scopes: List[str], expires_at: Optional[datetime] =
     it does not check who may mint what (§3, the mint rules belong to the API that mints).
     """
     if not valid_label(label):
-        raise ValueError(f"a label has 1 to {MAX_LABEL} characters, no spaces around it and no control characters "
-                         "or line separators")
+        raise ValueError(f"a label has 1 to {MAX_LABEL} characters, no spaces around it and no control or format "
+                         "characters or line separators")
     if not scopes or not all(scope_rules.valid_scope(s) for s in scopes):
         raise ValueError("every scope must be admin, or read:, write: or mint: followed by a valid path")
     token_id, secret = new_id(), new_secret()
@@ -233,37 +241,60 @@ class PastExpiry(ValueError):
     """The expiry asked for, or the one the minter's caps it to, is not after the database's current time."""
 
 
+class NeverAccepted(ValueError):
+    """The token asked for could never pass the token check: its chain of minters would be longer than the check
+    follows (MAX_CHAIN), which only rows the API does not write can lead to."""
+
+
+def _depends_on(chain: Sequence[Row]) -> List[str]:
+    """The ids of the rows `judge` reads the revocation and expiry of: the token itself, and its minters up to, not
+    including, the first that holds `admin` (whose tokens do not depend on it)."""
+    ids = [chain[0].id]
+    for minter in chain[1:]:
+        if scope_rules.is_admin(minter.scopes):
+            break
+        ids.append(minter.id)
+    return ids
+
+
 def mint(conn, minter_id: str, label: str, scopes: List[str], asked: Optional[datetime]) -> "Dict[str, Any] | Refused":
     """Mint a token for the minter `minter_id`, which the token check accepted and whose right to mint these scopes
     was judged from its scopes (§5, step 7). Returns the new token's entry with its secret under "token", or the
-    minter's Refused when it is no longer good (revoked or expired since the check). Raises PastExpiry.
+    minter's Refused when it is no longer good (revoked or expired since the check). Raises PastExpiry and
+    NeverAccepted, storing nothing.
 
-    In one write transaction: the rows of the minter's chain are locked FOR SHARE, read again and judged again at
-    that statement's time (see the module's notes). A minter that does not hold `admin` caps the expiry at its own
-    effective one, and a token asked for without expiry gets that one (§3); an admin's tokens do not depend on it.
+    In one write transaction: the rows of the minter's chain that it depends on (`_depends_on`) are locked FOR
+    SHARE, read again and judged again at that statement's time (see the module's notes). Every minter's effective
+    expiry caps the expiry of what it mints, an admin's included, and a token asked for without expiry gets that one
+    (§3). The new token is judged too, on the chain the token check will read for it, and its entry's `active` is
+    that verdict.
     """
     with conn.transaction():
         store._begin_write(conn)
-        ids = [r[2] for r in conn.execute(_chain_sql("id = %s", "null"), (minter_id,)).fetchall()]
-        conn.execute("select id from tokens where id = any(%s) order by id for share", (ids,))
-        rows = conn.execute(_chain_sql("id = %s", "statement_timestamp()"), (minter_id,)).fetchall()
-        if not rows:
+        first = [row for row, _ in _chains(conn.execute(_chain_sql("id = %s", "null"), (minter_id,)).fetchall())
+                 .get(minter_id, [])]
+        if not first:
             return Refused(UNKNOWN)
+        conn.execute("select id from tokens where id = any(%s) order by id for share", (_depends_on(first),))
+        rows = conn.execute(_chain_sql("id = %s", "statement_timestamp()"), (minter_id,)).fetchall()
         now = rows[0][8]
-        verdict = judge([row for row, _ in _chains(rows)[minter_id]], now)
+        chain = [row for row, _ in _chains(rows)[minter_id]]
+        verdict = judge(chain, now)
         if isinstance(verdict, Refused):
             return verdict
         expires = asked
-        if not scope_rules.is_admin(verdict.scopes) and verdict.expires is not None \
-                and (expires is None or expires > verdict.expires):
+        if verdict.expires is not None and (expires is None or expires > verdict.expires):
             expires = verdict.expires
         if expires is not None and expires <= now:
             raise PastExpiry("an expiry must be later than now")
         token_id, secret, created_at = insert(conn, label, scopes, expires, minter_id)
-    out = {"id": token_id, "label": label, "scopes": list(scopes), "minted_by": minter_id,
-           "created_at": store.iso(created_at), "expires": store.iso(expires), "revoked_at": None, "active": True,
-           "token": secret}
-    return out
+        new = Row(token_id, label, tuple(scopes), minter_id, expires, None)
+        child = judge(([new] + chain)[:MAX_CHAIN + 1], now)       # what the token check will read: MAX_CHAIN minters
+        if isinstance(child, Refused):
+            raise NeverAccepted("this token's chain of minters is too long for a token it mints to be accepted")
+    return {"id": token_id, "label": label, "scopes": list(scopes), "minted_by": minter_id,
+            "created_at": store.iso(created_at), "expires": store.iso(expires), "revoked_at": None,
+            "active": isinstance(child, Token), "token": secret}
 
 
 def _visible(caller: Token) -> Tuple[str, Tuple[Any, ...]]:
@@ -310,12 +341,17 @@ def listing(conn, caller: Token, limit: int, before: Optional[str]) -> Tuple[Lis
 def revoke(conn, caller: Token, token_id: str) -> Optional[Dict[str, Any]]:
     """Revoke the token `token_id` if `caller` may see it: set `revoked_at`, the one column the login may change,
     unless it is set already (revoking twice keeps the first time). Returns the token's entry, or None when the
-    caller may not see such a token, the same whether it is another's or none at all."""
+    caller may not see such a token, the same whether it is another's or none at all.
+
+    The row is taken first (FOR NO KEY UPDATE, which waits for the share locks of mints in progress, and for mints
+    that begin while it waits), and only then is the clock read: so `revoked_at` is later than the creation of
+    every token minted ahead of the revocation, and every mint that judges the token after it commits refuses."""
     where, params = _visible(caller)
     with conn.transaction():
         store._begin_write(conn)
-        conn.execute(f"update tokens set revoked_at = statement_timestamp() "
-                     f"where id = %s and revoked_at is null and {where}", (token_id,) + params)
-        if conn.execute(f"select 1 from tokens where id = %s and {where}", (token_id,) + params).fetchone() is None:
+        if conn.execute(f"select 1 from tokens where id = %s and {where} for no key update",
+                        (token_id,) + params).fetchone() is None:
             return None
+        conn.execute("update tokens set revoked_at = clock_timestamp() where id = %s and revoked_at is null",
+                     (token_id,))
         return _entries(conn, [token_id])[0]

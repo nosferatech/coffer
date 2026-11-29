@@ -335,6 +335,42 @@ class TokenRaceTest(RaceTestCase):
         held.commit()
         self.assertEqual(self.result(q)[0], 401)
 
+    def test_a_mint_takes_no_lock_on_the_admin_that_minted_its_minter(self):
+        # The chain the mint locks stops where judge's does, at the first minter holding admin: the organiser's
+        # tokens do not depend on that admin, so a revocation of it held open does not hold up their mints.
+        held = self.held_revocation(self.admin_id)
+        q = self.in_thread(lambda: self.mint(self.org))
+        try:
+            status = q.get(timeout=10)
+        finally:
+            held.rollback()
+        self.assertNotIsInstance(status, BaseException)
+        self.assertEqual(status[0], 201)
+
+    def test_mints_begun_while_a_revocation_waits_are_not_dated_after_it(self):
+        # The reviewer's scenario: a mint in progress holds its share lock on the minter's row; a revocation waits
+        # for it; more mints by the same minter begin meanwhile and commit first. The revocation takes the row before
+        # it reads the clock, so revoked_at is later than every token minted ahead of it; and from the moment it
+        # commits, every token a mint minter made stops working, and no mint by it succeeds.
+        for minter_id, secret in ((self.org_id, self.org), (self.admin_id, self.admin)):
+            with self.subTest(minter="mint" if minter_id == self.org_id else "admin"):
+                _, other_admin = self.make_token(["admin"], "Other operator")
+                held = self.held()
+                held.execute("select id from tokens where id = %s for share", (minter_id,))
+                revocation = self.in_thread(lambda: self.revoke_call(other_admin, minter_id))
+                self.wait_for_waiters(1)
+                late = [self.mint(secret) for _ in range(3)]
+                self.assertEqual([a[0] for a in late], [201] * 3)        # they overtook the waiting revocation
+                held.commit()
+                self.assertEqual(self.result(revocation)[0], 200)
+                rows = self.as_owner("select t.created_at <= m.revoked_at from tokens t join tokens m "
+                                     "on m.id = t.minted_by where m.id = %s", (minter_id,))
+                self.assertTrue(rows and all(ok for (ok,) in rows), rows)
+                for status, _, body in late:
+                    if status == 201 and minter_id == self.org_id:
+                        self.assertEqual(self.call("GET", "/v1/whoami", token=body["token"])[0], 401)
+                self.assertEqual(self.mint(secret)[0], 401)
+
     def test_a_token_minted_first_stops_the_moment_its_mint_minters_revocation_commits(self):
         status, _, minted = self.mint(self.org)
         self.assertEqual(status, 201)

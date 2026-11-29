@@ -158,11 +158,18 @@ class StoredTokenTest(DbTestCase):
                               ("line\nbreak", ["admin"]), ("del\x7f", ["admin"]),
                               ("next\x85line", ["admin"]), ("csi\x9b", ["admin"]),    # C1 control characters
                               ("line\u2028separator", ["admin"]), ("para\u2029separator", ["admin"]),
-                              ("ok", []), ("ok", ["read:Games"]), ("ok", ["root"])):
+                              # Unicode format characters (category Cf): bidirectional overrides and isolates,
+                              # zero-width characters, the soft hyphen, the byte order mark.
+                              ("Operator\u202e", ["admin"]), ("\u2066Operator\u2069", ["admin"]),
+                              ("Oper\u200bator", ["admin"]), ("Oper\u200dator", ["admin"]),
+                              ("Oper\u00adator", ["admin"]), ("\ufeffOperator", ["admin"]),
+                              ("Oper\u200eator", ["admin"]), ("ok", []), ("ok", ["read:Games"]), ("ok", ["root"])):
             with self.subTest(label=label, scopes=scopes):
                 with self.assertRaises(ValueError):
                     self.make_token(scopes, label)
         self.make_token(["read:games", "write:games/sheets/alice"], "Zażółć gęślą jaźń " + "x" * 182)
+        for label in ("Alice's sheet", "Ελένη και Ζωή", "日本語のラベル", "Émile — page 2"):
+            self.assertTrue(tokens.valid_label(label), label)
         self.assertEqual(self.as_owner("select count(*) from tokens"), [(1,)])
 
 

@@ -157,6 +157,8 @@ def expiry(value: Any) -> datetime:
     if m is None:
         raise bad_request("expires must be a time such as 2026-11-28T10:00:00Z, with its zone, or null")
     year, month, day, hour, minute, second = (int(g) for g in m.groups()[:6])
+    if second == 60:
+        raise bad_request("expires may not fall on a leap second (seconds 00 to 59)")
     fraction = int((m.group(7) or "0").ljust(6, "0"))
     try:
         if m.group(8):
@@ -395,7 +397,7 @@ class App:
         label, asked, expires = body["label"], body["scopes"], body.get("expires")
         if not tokens.valid_label(label):
             raise bad_request(f"label must have 1 to {tokens.MAX_LABEL} characters, no spaces around it, no control "
-                              "characters and no line separators")
+                              "or format characters and no line separators")
         if not isinstance(asked, list) or not 1 <= len(asked) <= tokens.MAX_SCOPES:
             raise bad_request(f"scopes must be a list of 1 to {tokens.MAX_SCOPES} scopes")
         if not all(isinstance(s, str) and scopes.valid_scope(s) for s in asked):
@@ -544,6 +546,9 @@ class App:
                 minted = tokens.mint(conn, token.id, asked.label, list(asked.scopes), asked.expires)
             except tokens.PastExpiry as e:
                 raise bad_request(str(e)) from None
+            except tokens.NeverAccepted:
+                # A token the token check would refuse is not minted (§3): the caller may not mint it.
+                raise ApiError(403, "forbidden", FORBIDDEN) from None
         if isinstance(minted, tokens.Refused):
             # The minter was revoked or expired between the token check and the mint (§3): it is no longer good.
             if call.trace is not None:

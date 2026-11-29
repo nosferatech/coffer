@@ -152,6 +152,23 @@ class MintScopeTest(TokenCallsTestCase):
         self.assertEqual((status, body["writer"]), (201, "Alice's sheet"))
         self.assertEqual(self.put("games/sheets/bob", {}, token=alice, create=True)[0], 403)
 
+    def test_a_token_that_could_never_be_accepted_is_not_minted(self):
+        # Ruling: the mint answer's "active" comes from tokens.judge, on the chain the token check will read; a mint
+        # whose token that check would refuse is refused (403), not stored. Only rows the API never writes reach
+        # it: here a chain of mint tokens, each made by the one before, from one made on the server.
+        prev, chain = None, []
+        for i in range(tokens.MAX_CHAIN + 1):
+            prev, secret = self.make_token(["write:games", "mint:games"], f"link {i}", minted_by=prev)
+            chain.append(secret)
+        self.assertEqual(self.whoami(chain[-1])[0], 200)                   # the deepest link is still accepted
+        before = self.count_tokens()
+        status, _, body = self.mint(chain[-1], ["read:games/a"])
+        self.assertEqual((status, body["error"]), (403, "forbidden"))
+        self.assertEqual(self.count_tokens(), before)
+        body = self.minted(chain[-2], ["read:games/a"])                    # one link less deep: accepted
+        self.assertTrue(body["active"])
+        self.assertEqual(self.whoami(body["token"])[0], 200)
+
     def test_tokens_without_admin_or_mint_cannot_use_the_token_calls(self):
         # §5: the three calls need "admin, or mint".
         _, reader = self.make_token(["read:games"])
@@ -188,7 +205,10 @@ class MintBodyTest(TokenCallsTestCase):
             ({"label": "", "scopes": ["read:games/sheets/a"]}, "an empty label"),
             ({"label": " padded", "scopes": ["read:games/sheets/a"]}, "a padded label"),
             ({"label": "line\nbreak", "scopes": ["read:games/sheets/a"]}, "a control character"),
-            ({"label": "line sep", "scopes": ["read:games/sheets/a"]}, "a line separator"),
+            ({"label": "line\u2028sep", "scopes": ["read:games/sheets/a"]}, "a line separator"),
+            ({"label": "Operator\u202e", "scopes": ["read:games/sheets/a"]}, "a bidirectional override"),
+            ({"label": "Oper\u200bator", "scopes": ["read:games/sheets/a"]}, "a zero-width space"),
+            ({"label": "Oper\u00adator", "scopes": ["read:games/sheets/a"]}, "a soft hyphen"),
             ({"label": "x" * 201, "scopes": ["read:games/sheets/a"]}, "a label too long"),
             ({"label": 7, "scopes": ["read:games/sheets/a"]}, "a label that is not a string"),
         ]
@@ -207,6 +227,7 @@ class MintBodyTest(TokenCallsTestCase):
         self.assertEqual(self.mint(self.admin, [f"read:games/a{i}" for i in range(32)])[0], 201)
         self.assertEqual(self.mint(org["token"], ["read:games/sheets/a"], label="x" * 200)[0], 201)
         self.assertEqual(self.mint(org["token"], ["read:games/sheets/a"], label="Zażółć")[0], 201)
+        self.assertEqual(self.mint(org["token"], ["read:games/sheets/a"], label="Alice's sheet, page 2")[0], 201)
         self.assertEqual(self.mint(org["token"], ["read:games/sheets/a"], expires=None)[0], 201)
 
 
@@ -250,12 +271,47 @@ class ExpiryTest(TokenCallsTestCase):
         self.assertEqual(self.minted(org["token"], ["read:games/sheets/a"], expires=iso(later))["expires"],
                          iso(later))
 
-    def test_an_admin_does_not_cap_what_it_mints(self):
-        # "A token minted by an admin does not depend on that admin token."
-        _, admin = self.make_token(["admin"], expires_in=DAY)
+    def test_an_expiring_admin_caps_what_it_mints(self):
+        # Ruling (design.md §3): every minter's effective expiry caps what it mints, an admin's included, so an
+        # admin token that expires in a day cannot leave behind an admin token that never does.
+        temp_id, temp = self.make_token(["admin"], "Temporary operator", expires_in=DAY)
+        (temp_expires,) = self.as_owner("select expires_at from tokens where id = %s", (temp_id,))[0]
+        for scopes in (["admin"], ["write:games", "mint:games"], ["read:games"]):
+            with self.subTest(scopes=scopes, asked="later"):
+                body = self.minted(temp, scopes, expires=iso(temp_expires + 10 * DAY))
+                self.assertEqual((body["expires"], self.stored(body["id"])), (iso(temp_expires), temp_expires))
+                self.assertEqual(self.whoami(body["token"])[2]["expires"], iso(temp_expires))
+            with self.subTest(scopes=scopes, asked="none"):
+                body = self.minted(temp, scopes)
+                self.assertEqual((body["expires"], self.stored(body["id"])), (iso(temp_expires), temp_expires))
+        early = (temp_expires - timedelta(hours=1)).replace(microsecond=0)
+        body = self.minted(temp, ["admin"], expires=iso(early))
+        self.assertEqual((body["expires"], self.stored(body["id"])), (iso(early), early))
+
+    def test_the_admin_an_expiring_admin_mints_stops_no_later_than_its_minter(self):
+        # The reviewer's case: the minter's day passes (its expiry moved into the past as the owner, standing in
+        # for the clock, and the minted token's moved with it as its cap would have put it).
+        temp_id, temp = self.make_token(["admin"], "Temporary operator", expires_in=DAY)
+        made = self.minted(temp, ["admin"], label="Kept")
+        self.assertEqual(self.stored(made["id"]), self.stored(temp_id))
+        self.as_owner("update tokens set expires_at = now() - interval '1 second' where id in (%s, %s)",
+                      (temp_id, made["id"]))
+        self.assertEqual(self.whoami(temp)[0], 401)
+        self.assertEqual(self.whoami(made["token"])[0], 401)
+
+    def test_an_admin_without_expiry_mints_what_is_asked(self):
+        # The first admin token has no expiry, and still mints tokens with none.
         later = (datetime.now(timezone.utc) + 10 * DAY).replace(microsecond=0)
-        self.assertEqual(self.minted(admin, ["read:games"], expires=iso(later))["expires"], iso(later))
-        self.assertIsNone(self.minted(admin, ["read:games"])["expires"])
+        self.assertEqual(self.minted(self.admin, ["admin"], expires=iso(later))["expires"], iso(later))
+        self.assertIsNone(self.minted(self.admin, ["admin"])["expires"])
+        self.assertIsNone(self.minted(self.admin, ["read:games"], expires=None)["expires"])
+
+    def test_a_token_an_admin_minted_does_not_depend_on_its_revocation(self):
+        # What stays as designed: "A token minted by an admin does not depend on that admin token" (revocation).
+        temp_id, temp = self.make_token(["admin"], "Temporary operator", expires_in=DAY)
+        made = self.minted(temp, ["read:games"])
+        self.revoke(temp_id)
+        self.assertEqual(self.whoami(made["token"])[0], 200)
 
     def test_an_expiry_that_is_not_after_now_is_400(self):
         before = self.count_tokens()
@@ -276,6 +332,12 @@ class ExpiryTest(TokenCallsTestCase):
             with self.subTest(value=value):
                 status, _, body = self.mint(self.admin, ["read:games"], expires=value)
                 self.assertEqual((status, body["error"]), (400, "bad_request"))
+
+    def test_a_leap_second_is_refused_and_says_so(self):
+        status, _, body = self.mint(self.admin, ["read:games"], expires="2100-12-31T23:59:60Z")
+        self.assertEqual((status, body["error"]), (400, "bad_request"))
+        self.assertIn("leap second", body["message"])
+        self.assertEqual(self.mint(self.admin, ["read:games"], expires="2100-12-31T23:59:59Z")[0], 201)
 
     def test_a_time_with_an_offset_is_the_same_moment_written_in_utc(self):
         body = self.minted(self.admin, ["read:games"], expires="2100-01-01T05:30:00.25+05:30")

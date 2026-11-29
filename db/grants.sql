@@ -17,6 +17,29 @@ begin;
 
 -- Names below are written in full; this keeps anything another role created out of the way while the owner runs it.
 set local search_path = pg_catalog, pg_temp;
+set local lock_timeout = '30s';
+
+-- The login check below is called as the owner, so it must be the one the migrations made: the function with exactly
+-- this signature, owned by the role running this, checked in this transaction (design.md §7). Anything else under that
+-- name (a superuser's, or one committed after the check of public) is not called. The three tables granted on must be
+-- the owner's tables too.
+do $own$
+declare
+  t text;
+begin
+  if coalesce((select p.proowner from pg_proc p
+               where p.oid = to_regprocedure('public.coffer_login_problems(name)')), 0) <> current_user::regrole::oid then
+    raise exception 'public.coffer_login_problems(name) is not the owner''s: it must exist and belong to %, which the '
+                    'migrations make it; run them first, as %', current_user, current_user;
+  end if;
+  foreach t in array array['collections', 'tokens', 'versions'] loop
+    if (select c.relkind = 'r' and c.relowner = current_user::regrole::oid
+          from pg_class c where c.oid = to_regclass('public.' || t)) is not true then
+      raise exception 'public.% is not a table of %: run the migrations first, as %', t, current_user, current_user;
+    end if;
+  end loop;
+end
+$own$;
 
 revoke all on public.collections, public.tokens, public.versions from :"login";
 grant select, insert on public.collections, public.tokens, public.versions to :"login";

@@ -33,6 +33,13 @@ begin
   if exists (select 1 from pg_auth_members where member = r.oid) then
     return next 'it is a member of another role, so it could SET ROLE to it';
   end if;
+  -- And the other way round: a role that is a member of the login can SET ROLE to it, and so read and write
+  -- Coffer's tables with the login's rights.
+  select string_agg(pg_get_userbyid(m.member), ', ' order by pg_get_userbyid(m.member)) into t
+    from pg_auth_members m where m.roleid = r.oid;
+  if t is not null then
+    return next format('another role is a member of it (%s), so it could SET ROLE to it', t);
+  end if;
 
   -- An owner holds every right on what it owns. The database's owner owns the schema public through
   -- pg_database_owner.

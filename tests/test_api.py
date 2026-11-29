@@ -271,6 +271,7 @@ class ServiceLoginTest(ServiceTestCase):
             self.assertEqual(conn.execute("show statement_timeout").fetchone()[0], "10s")
             self.assertEqual(conn.execute("show idle_in_transaction_session_timeout").fetchone()[0], "15s")
             self.assertEqual(conn.execute("show search_path").fetchone()[0], "public, pg_temp")
+            self.assertEqual(conn.execute("show client_encoding").fetchone()[0], "UTF8")
 
     def test_a_table_in_a_schema_named_like_the_login_is_not_read(self):
         # The default search_path is "$user", public: a schema named like the login would be read first.

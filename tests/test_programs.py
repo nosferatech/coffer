@@ -223,3 +223,45 @@ class AdminTokenCommandTest(ProgramTestCase):
                 self.assertEqual(done.returncode, 2)
                 self.assertEqual(done.stdout, "")
         self.assertEqual(self.as_owner("select count(*) from tokens"), [(0,)])
+
+
+class EncodingTest(ProgramTestCase):
+    """design.md §8: the database's encoding must be UTF8. In LATIN1 an ordinary document holding a character
+    outside it cannot be stored, and in SQL_ASCII the service gets bytes back instead of text; so the service, the
+    admin token command and the migrations refuse such a database, saying how to make one that works."""
+
+    def database(self, encoding: str) -> str:
+        dbname = "x_" + uuid.uuid4().hex[:12]
+        self.cluster.sql("postgres", f"create database {dbname} owner {OWNER} encoding '{encoding}' locale 'C' "
+                                     "template template0")
+        self.addCleanup(self.cluster.sql, "postgres", f"drop database {dbname} with (force)")
+        return dbname
+
+    def test_the_service_and_the_admin_token_command_refuse_a_database_that_is_not_utf8(self):
+        for encoding in ("LATIN1", "SQL_ASCII"):
+            with self.subTest(encoding=encoding):
+                settings = self.settings_file(database=self.cluster.dsn(self.database(encoding), SERVICE))
+                p = self.service(settings)
+                self.assertEqual(p.finish(), 2, p.seen)
+                everything = "\n".join(p.seen)
+                self.assertIn(f"the database's encoding is {encoding}; Coffer needs UTF8", everything)
+                self.assertIn("encoding 'UTF8'", everything)
+                done = subprocess.run([sys.executable, "-m", "coffer_service.admin_token", settings, "--label", "Op"],
+                                      cwd=ROOT, capture_output=True, text=True, timeout=WAIT)
+                self.assertEqual((done.returncode, done.stdout), (2, ""), done.stderr)
+                self.assertIn("Coffer needs UTF8", done.stderr)
+
+    def test_the_migrations_refuse_a_database_that_is_not_utf8(self):
+        for encoding in ("LATIN1", "SQL_ASCII"):
+            with self.subTest(encoding=encoding):
+                owner = self.cluster.dsn(self.database(encoding), OWNER)
+                with self.assertRaisesRegex(migrate.MigrationError, f"encoding is {encoding}; Coffer needs UTF8"):
+                    migrate.migrate(owner)
+                with psycopg.connect(owner, autocommit=True) as conn:
+                    self.assertEqual(conn.execute("select to_regclass('public.schema_migrations')").fetchone(),
+                                     (None,))
+
+    def test_a_utf8_database_passes(self):
+        owner = self.cluster.dsn(self.database("UTF8"), OWNER)
+        self.assertEqual(migrate.migrate(owner), ["0001_tables.sql", "0002_login_check.sql"])
+

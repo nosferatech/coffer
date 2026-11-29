@@ -24,13 +24,21 @@ class LoginProblems(Exception):
     pass
 
 
+class WrongEncoding(Exception):
+    pass
+
+
 def make(conninfo: str, label: str) -> "tuple[str, str]":
     """Store a new admin token (no minter, no expiry); return (id, secret). Refuses, storing nothing, when the
-    login's rights are wider than design.md §7 allows, as the service refuses to start."""
+    database is not UTF8 (§8) or the login's rights are wider than design.md §7 allows, as the service refuses to
+    start."""
     import psycopg
-    from .server import login_problems, prepare_session
+    from .server import encoding_problem, login_problems, prepare_session
     with psycopg.connect(conninfo, autocommit=True, connect_timeout=10) as conn:
         prepare_session(conn)
+        wrong_encoding = encoding_problem(conn)
+        if wrong_encoding is not None:
+            raise WrongEncoding(wrong_encoding)
         problems = login_problems(conn)
         if problems:
             raise LoginProblems("; ".join(problems))
@@ -55,6 +63,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     import psycopg
     try:
         token_id, secret = make(settings.database, args.label)
+    except WrongEncoding as e:
+        print(f"admin_token: {e}", file=sys.stderr)
+        return 2
     except LoginProblems as e:
         print(f"admin_token: the service login has rights beyond design.md section 7: {e}", file=sys.stderr)
         return 2

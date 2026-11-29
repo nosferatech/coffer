@@ -16,6 +16,7 @@ Writes (§4):
 """
 from __future__ import annotations
 
+import json
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -45,6 +46,17 @@ class RawJson:
 
     def __init__(self, text: str):
         self.text = text
+
+
+def dumps(value: Any) -> str:
+    """The JSON text of an answer's body, compact; a RawJson goes in as it is."""
+    if isinstance(value, RawJson):
+        return value.text
+    if isinstance(value, dict):
+        return "{" + ",".join(json.dumps(str(k), ensure_ascii=False) + ":" + dumps(v) for k, v in value.items()) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(dumps(v) for v in value) + "]"
+    return json.dumps(value, ensure_ascii=False)
 
 
 def parent(path: str) -> Optional[str]:

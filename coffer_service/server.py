@@ -37,7 +37,7 @@ from typing import Any, List, Optional
 
 from .app import App, Request, Response, Trace
 from .errors import ApiError
-from .store import RawJson
+from .store import dumps
 from .settings import Settings, SettingsError, load
 
 log = logging.getLogger("coffer")
@@ -57,19 +57,8 @@ def log_line(method: Optional[str], trace: Trace, status: "int | str", started: 
              int((time.monotonic() - started) * 1000))
 
 
-def _dumps(value: Any) -> str:
-    """JSON text of an answer's body. A RawJson (a document's body as Postgres returned it) goes in as it is."""
-    if isinstance(value, RawJson):
-        return value.text
-    if isinstance(value, dict):
-        return "{" + ",".join(json.dumps(str(k), ensure_ascii=False) + ":" + _dumps(v) for k, v in value.items()) + "}"
-    if isinstance(value, (list, tuple)):
-        return "[" + ",".join(_dumps(v) for v in value) + "]"
-    return json.dumps(value, ensure_ascii=False)
-
-
 def encode(response: Response) -> bytes:
-    return _dumps(response.body).encode("utf-8")
+    return dumps(response.body).encode("utf-8")
 
 
 def read_away(sock: socket.socket, max_bytes: int, seconds: float) -> None:

@@ -388,19 +388,22 @@ class App:
         return Response(200, v.envelope(with_body=True), {"ETag": f'"{v.etag}"'})
 
     def _listing(self, conn: Any, call: Call) -> Response:
-        """The collection's documents without bodies; with `expand=1` with them, refused with 413 `too_large` when
-        they come to more than `max_restore_bytes` together (the rule of a backup, §6)."""
+        """The collection's documents, with their bodies when `expand=1`. The whole answer is at most
+        `max_restore_bytes`, the rule of a backup (§5, §6): each document's part is encoded as it is read and counted,
+        so a listing that would pass the cap is refused with 413 `too_large` before it is all in memory."""
         expand = call.query.get("expand") == "1"
         cap = self.settings.max_restore_bytes
-        total, documents = 0, []
+        total = len(store.dumps({"collection": call.path, "documents": []}).encode("utf-8"))
+        documents: List[store.RawJson] = []
         for v in store.listing(conn, call.path, include_deleted=call.query.get("deleted") == "1",
                                with_bodies=expand):
-            if expand and v.body is not None:
-                total += len(v.body.encode("utf-8"))
-                if total > cap:
-                    raise ApiError(413, "too_large", f"the bodies together are larger than {cap} bytes: list "
-                                   "without expand and read the documents one at a time")
-            documents.append(v.envelope(with_body=expand))
+            text = store.dumps(v.envelope(with_body=expand))
+            total += len(text.encode("utf-8")) + (1 if documents else 0)
+            if total > cap:
+                raise ApiError(413, "too_large", f"the listing is larger than {cap} bytes: "
+                               + ("list without expand and read the documents one at a time" if expand
+                                  else "the collection holds more than one answer may carry"))
+            documents.append(store.RawJson(text))
         return Response(200, {"collection": call.path, "documents": documents})
 
     def put_document(self, call: Call) -> Response:

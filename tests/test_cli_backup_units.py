@@ -186,8 +186,10 @@ class WriteAtomicTest(TempDir):
             return f.read()
 
     def test_written_private_and_durable(self):
-        with mock.patch.object(cli, "sync_folder", wraps=cli.sync_folder) as synced:
+        with mock.patch.object(cli, "sync_folder", wraps=cli.sync_folder) as synced, \
+                mock.patch.object(cli.os, "fsync", wraps=os.fsync) as flushed:
             cli.write_atomic(self.dir, "a.json", b"data\n", replace=False)
+        self.assertEqual(flushed.call_count, 2)            # the file, then the folder's entry
         self.assertEqual(self.read("a.json"), b"data\n")
         self.assertEqual(stat.S_IMODE(os.stat(self.p("a.json")).st_mode), 0o600)
         synced.assert_called_once_with(self.dir)

@@ -273,6 +273,8 @@ class BackupFolderTest(BackupTestCase):
                       ran.err)
         self.assertFalse(os.path.exists(self.snap))
         self.coffer("backup", "coffer-backup.json", "-o", "b.json")     # one file has no such problem
+        self.created("games/sheets/nul", {"a": 1})        # a device name on Windows only
+        self.assertIn("4 files written", self.coffer("backup", "games", "--dir", "snap").err)
 
     def test_a_target_that_is_not_a_folder_and_a_broken_index(self):
         self.write("afile", "x")

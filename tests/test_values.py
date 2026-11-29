@@ -90,6 +90,21 @@ class DocumentTest(unittest.TestCase):
         # 200,000 levels in 400 KB: the parser would recurse into it; the depth is counted first.
         self.assertRefused("[" * 200000 + "]" * 200000, "nested more than 100")
 
+    def test_an_unterminated_string_is_refused_in_time_linear_in_the_body(self):
+        # A string that never ends, full of escaped quotes: the depth count used to retry the string pattern at every
+        # quote, each time to the end of the body, so 128 KiB cost about 30 s and 256 KiB about two minutes of CPU,
+        # holding the interpreter. Now it is refused at the first unterminated string. The bound (3 s for 128 KiB) is
+        # ten times from both costs: the old scan took 30 s, the fixed one takes milliseconds.
+        import time
+        for raw in (b'{"a": "' + b'\\"' * (64 * KiB), b'{"a": "x", "b": "' + b'\\"' * (64 * KiB),
+                    b'{"a": [' + b'"' + b'\\"' * (64 * KiB)):
+            with self.subTest(start=raw[:16]):
+                started = time.monotonic()
+                with self.assertRaisesRegex(values.Refused, "not valid JSON"):
+                    values.document(raw, 1024 * KiB)
+                self.assertLess(time.monotonic() - started, 3)
+        doc('{"a": "\\"[{", "b": ["\\\\", "]"]}')          # quotes and brackets inside strings still pass
+
     def test_numbers_postgres_numeric_cannot_hold_are_refused(self):
         # Measured on Postgres 18: 1e131071 and 1e-16383 are stored, one more digit either way is not.
         for text in ("1e131072", "1e-16384", "1" + "0" * 131072, "1.5e-16383", "-1e131072"):

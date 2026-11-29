@@ -34,9 +34,11 @@ MAX_DEPTH = 100
 MAX_INTEGER_DIGITS = 131072      # Postgres numeric: digits before the decimal point
 MAX_FRACTION_DIGITS = 16383      # Postgres numeric: digits after the decimal point
 
-# A string (so that brackets inside one are skipped), or a bracket. Used only to count depth before parsing, so that
-# the parser never recurses deeper than MAX_DEPTH + 1.
-_DEPTH_TOKENS = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|[\[\]{}]', re.DOTALL)
+# A whole string (so that brackets inside one are skipped), a quote that starts a string which never ends, or a
+# bracket. Used to count depth before parsing, so that the parser never recurses deeper than MAX_DEPTH + 1. The scan
+# stops at a string that never ends: the body is not JSON. Scanning on past it would try the string pattern again at
+# every later quote, each time to the end of the body, which costs time quadratic in the body's length.
+_DEPTH_TOKENS = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|"|[\[\]{}]', re.DOTALL)
 
 
 class Refused(ValueError):
@@ -85,7 +87,10 @@ def written_length(literal: str) -> int:
 def _check_depth(text: str) -> None:
     depth = 0
     for m in _DEPTH_TOKENS.finditer(text):
-        c = m.group()[0]
+        token = m.group()
+        c = token[0]
+        if token == '"':
+            raise Refused("the body is not valid JSON")
         if c in "[{":
             depth += 1
             if depth > MAX_DEPTH:

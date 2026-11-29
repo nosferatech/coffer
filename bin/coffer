@@ -17,10 +17,15 @@ What it promises, each written into design.md section 9:
 - A document's numbers are kept as their source text, so no digit is lost on the way in or out.
 - Text from the server is printed through one escaping function, so it cannot move the cursor, clear the screen or
   fake a line of output. `--json` prints the server's answer with the same value, escaped the same way.
+- The only files it writes are those of `backup -o FILE` and `backup --dir DIR`: each through a private temporary file
+  renamed into place, never through a symbolic link, never over a file it did not write or one edited since, unless
+  --replace says so, and never holding the token in use.
 """
 from __future__ import annotations
 
 import argparse
+import errno
+import hashlib
 import http.client
 import ipaddress
 import json
@@ -35,7 +40,7 @@ import time
 import traceback
 import unicodedata
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import quote, urlencode, urlsplit
 
 VERSION = "1"
@@ -58,7 +63,8 @@ EXIT_CODES: List[Tuple[int, str, str]] = [
     (5, "bad_answer", "the answer is not usable: a redirect, not JSON, malformed, or an unexpected status"),
     (6, "token_in_output", "the answer holds the token in use, so nothing was printed (revoke a stored token)"),
     (7, "secret_not_shown", "a token was minted but its secret could not be written: revoke it (id on stderr)"),
-    (8, "output_failed", "standard output could not be written: closed, disk full, or file too large"),
+    (8, "output_failed", "standard output, or a file the tool writes, could not be written: closed, disk full, "
+                         "no permission, or file too large"),
     (10, "bad_request", "the server refused the request as malformed (400, 411, 428)"),
     (11, "unauthorized", "the token is missing, unknown, revoked or expired (401)"),
     (12, "forbidden", "the token may not do this, or the instance does not serve admin (403)"),
@@ -69,6 +75,8 @@ EXIT_CODES: List[Tuple[int, str, str]] = [
     (17, "rate_limited", "too many writes; the message says how many seconds to wait (429)"),
     (18, "database_full", "the database is full until an admin makes room (507)"),
     (19, "unavailable", "the service is busy or its database unavailable; try again (503, 408)"),
+    (20, "restore_stopped", "a restore stopped and wrote nothing: a conflict, or a missing, dropped or clashing "
+                            "collection (409); the report says which"),
     (130, "interrupted", "interrupted (Ctrl-C)"),
 ]
 EXIT = {name: code for code, name, _ in EXIT_CODES}
@@ -366,6 +374,12 @@ class Output:
     def discard(self) -> None:
         self._pending = []
 
+    def stdout_is_terminal(self) -> bool:
+        try:
+            return bool(self._stdout.isatty())
+        except (AttributeError, OSError, ValueError):
+            return False
+
     def new_secret(self, secret: str, token_id: str) -> None:
         """A newly minted token: the one secret the tool prints, once, alone on standard output. From then on it is
         hidden like the token in use. If it cannot be written, the token is live and its secret lost: say so."""
@@ -406,10 +420,16 @@ PATH_RULE = ("segments of a-z, 0-9, '-', '_' and '.' joined by '/', each startin
              "most 64 characters, at most 200 in all (design.md section 2)")
 
 
+def is_valid_path(path: Any, document: bool = False) -> bool:
+    """Whether `path` follows design.md §2's rules (and has two segments or more when `document`)."""
+    return (isinstance(path, str) and 0 < len(path) <= 200 and all(_SEGMENT.fullmatch(s) for s in path.split("/"))
+            and (not document or "/" in path))
+
+
 def check_path(path: str, document: bool = False) -> str:
     """`path` itself when it follows design.md §2 (and has two segments or more when `document`); a usage error that
     says why otherwise. Nothing is corrected: the service is the judge, this is for a clearer message."""
-    if not path or len(path) > 200 or not all(_SEGMENT.fullmatch(s) for s in path.split("/")):
+    if not is_valid_path(path):
         raise Fail("usage", f"not a valid path: {clean(path)}; a path is {PATH_RULE}")
     if document and "/" not in path:
         raise Fail("usage", f"{clean(path)} is not a document's path: a document's path is its collection's "
@@ -719,6 +739,16 @@ def describe_error(status: int, data: Dict[str, Any], headers: Dict[str, str]) -
                      f"{clean(data.get('etag'))}")
     elif status == 409 and data.get("collection") is not None:
         lines.append(f"the existing collection: {clean(data.get('collection'))}")
+    elif status in (400, 413) and isinstance(data.get("problems"), list):
+        # A restore file whose documents break the rules of design.md §2: each document and the rule it broke.
+        problems = data["problems"]
+        lines.append("the documents that break the rules:")
+        for p in problems:
+            where = p.get("path", p.get("at")) if isinstance(p, dict) else None
+            lines.append(f"  {clean(where)}: {clean(p.get('problem') if isinstance(p, dict) else p)}")
+        total = data.get("problems_total")
+        if isinstance(total, Number) and _WHOLE.fullmatch(total.text) and int(total.text) > len(problems):
+            lines.append(f"  and {int(total.text) - len(problems)} more")
     return lines
 
 
@@ -1226,6 +1256,862 @@ def cmd_whoami(args: argparse.Namespace, client: Client, out: Output) -> int:
     return 0
 
 
+# -- backup and restore (design.md §6, §9) ---------------------------------------------------------------------------
+
+BACKUP_FORMAT = "coffer-backup/1"
+INDEX_NAME = "coffer-backup.json"          # the index at the top of a directory backup (design.md §6)
+INDEX_FORMAT = "coffer-backup-dir/1"
+RESTORE_BYTES = 16 * 1024 * 1024           # the service's default max_restore_bytes (design.md §5)
+RESTORE_ENTRIES = 10000                    # the service's default max_restore_documents (design.md §5)
+BUSY_RETRIES = 3                           # more attempts after 503 busy (design.md §5: retry after a short wait)
+TEMP_PREFIX = ".coffer-tmp-"               # a temporary file, renamed into place once it is whole
+WINDOWS_DEVICES = ({"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)}
+                   | {f"lpt{i}" for i in range(1, 10)})
+HISTORY_NOT_BUILT = ("is a backup with history; loading one is not built yet (design.md section 12, step 5): "
+                     "restore a backup made without --history")
+FOLDER_KIND = {"link": "a symbolic link is in the way (coffer never follows one in the folder)",
+               "other": "something that is neither a regular file nor a folder is in the way",
+               "folder": "a folder is in the way", "file": "a file is in the way",
+               "case": "a name that differs only in case is in the way (on a file system that ignores case)"}
+
+Collections = List[Tuple[str, List[Tuple[Any, Optional[str], bytes]]]]   # (collection, [(document, etag, body)])
+
+
+def at_or_below(path: Any, roots: Sequence[str]) -> bool:
+    return isinstance(path, str) and any(path == r or path.startswith(r + "/") for r in roots)
+
+
+def listed(names: Sequence[str], most: Optional[int] = 20) -> List[str]:
+    """Lines naming each of `names` (already safe to print), at most `most` of them and then how many more."""
+    shown = names if most is None else names[:most]
+    lines = ["  " + n for n in shown]
+    if len(names) > len(shown):
+        lines.append(f"  and {len(names) - len(shown)} more")
+    return lines
+
+
+def sha256(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def bulk(client: Client, out: Output, method: str, path: str, query: Sequence[Tuple[str, str]],
+         body: Optional[bytes] = None) -> Answer:
+    """A backup or a restore request. A 503 `busy` (too many backups and restores in flight, design.md §5) is tried
+    again BUSY_RETRIES times after the wait its Retry-After asks for, from 1 to 5 s; nothing else is retried. A request
+    that runs out of time says how to give a large transfer more."""
+    attempt = 0
+    while True:
+        try:
+            return client.request(method, path, query, body=body)
+        except ApiFail as e:
+            if e.status != 503 or e.error != "busy" or attempt >= BUSY_RETRIES:
+                raise
+            asked = e.headers.get("retry-after", "")
+            wait = min(max(int(asked), 1), 5) if re.fullmatch(r"[0-9]{1,6}", asked) else 1
+            attempt += 1
+            out.err(f"coffer: the service is busy with other backups and restores; trying again in {wait} s "
+                    f"(attempt {attempt + 1} of {BUSY_RETRIES + 1})")
+            time.sleep(wait)
+        except Fail as e:
+            if e.code == EXIT["unreachable"] and e.message.startswith("no complete answer"):
+                e.lines.append("a backup or restore of up to 16 MiB can take longer than that over a slow link: give "
+                               "--timeout SECONDS (up to 3600), or set timeout in the profile")
+                if method != "GET":
+                    e.lines.append("to see whether this restore was applied, run it again with --dry-run: the "
+                                   "documents it wrote then show as unchanged")
+            raise
+
+
+def check_backup(data: Dict[str, Any], history: bool) -> List[Tuple[str, List[Dict[str, Any]]]]:
+    """The collections of a backup answer, each with its documents, checked before anything is written: the format,
+    every path valid, each document in its collection and none twice, every version and etag well formed, and
+    (without history) every body an object."""
+    if data.get("format") != BACKUP_FORMAT:
+        raise bad_answer(f'it is not a backup file (its format is not "{BACKUP_FORMAT}")')
+    result, seen = [], set()
+    for c in entries_of(data, "collections"):
+        cpath = c.get("path")
+        if not is_valid_path(cpath) or cpath in seen:
+            raise bad_answer("a collection's path is malformed or given twice")
+        seen.add(cpath)
+        documents = entries_of(c, "documents")
+        for d in documents:
+            dpath = d.get("path")
+            if not is_valid_path(dpath, document=True) or dpath.rpartition("/")[0] != cpath or dpath in seen:
+                raise bad_answer("a document's path is malformed, given twice, or not in its collection")
+            seen.add(dpath)
+            for v in (entries_of(d, "versions") if history else [d]):
+                version_of(v)
+                etag_of(v)
+                if not history and not isinstance(v.get("body"), dict):
+                    raise bad_answer("a document has no body object")
+        result.append((cpath, documents))
+    return result
+
+
+def token_holders(collections: List[Tuple[str, List[Dict[str, Any]]]], token: str) -> List[str]:
+    return [clean(d["path"]) for _, docs in collections for d in docs if token in dump(d, shown=False)]
+
+
+def token_in_backup(collections: List[Tuple[str, List[Dict[str, Any]]]], token: str) -> Fail:
+    """Exit 6: the backup holds the token in use, so nothing of it is written anywhere (design.md §9)."""
+    holders = token_holders(collections, token) or ["(not in a document: in the backup's envelope)"]
+    return Fail("token_in_output", "the token this tool is using is in the backup, so nothing was written; everyone "
+                                   "who can read those documents has the token: revoke it and mint a new one",
+                ["the documents that hold it:"] + listed(holders))
+
+
+def os_reason(e: BaseException) -> str:
+    if isinstance(e, OSError) and e.errno == errno.ELOOP:
+        return "it is a symbolic link, which coffer does not follow"
+    return clean(getattr(e, "strerror", None) or str(e) or type(e).__name__)
+
+
+def read_regular(path: str, cap: int) -> bytes:
+    """The bytes of a regular file, opened without following a symbolic link (as its last part) and without waiting on
+    a named pipe. ValueError when it is not a regular file or holds more than `cap` bytes; OSError otherwise."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+                 | getattr(os, "O_BINARY", 0))
+    with os.fdopen(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise ValueError("it is not a regular file")
+        raw = f.read(cap + 1)
+    if len(raw) > cap:
+        raise ValueError(f"it is larger than {cap} bytes")
+    return raw
+
+
+def sync_folder(folder: str) -> None:
+    """Make a rename in `folder` durable where the platform allows it (fsync of the folder); best effort."""
+    if os.name == "nt":
+        return
+    try:
+        fd = os.open(folder, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def write_atomic(folder: str, name: str, data: bytes, replace: bool) -> None:
+    """Write `data` to folder/name so that the name holds either what it held before or all of `data`, never part of
+    it: through a temporary file in the same folder, created private (mode 600) without following a link, written,
+    flushed to disk, renamed into place, and the folder's entry then made durable too. Without `replace` an existing
+    name is never replaced: a hard link puts the file in place only while the name is free (FileExistsError
+    otherwise). The temporary file is removed whatever fails; only a process killed in between can leave it."""
+    tmp = os.path.join(folder, TEMP_PREFIX + os.urandom(8).hex())
+    target = os.path.join(folder, name)
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+                 | getattr(os, "O_BINARY", 0), 0o600)
+    try:
+        try:
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if replace:
+            os.replace(tmp, target)
+        else:
+            try:
+                os.link(tmp, target)
+            except FileExistsError:
+                raise
+            except OSError:                       # a file system without hard links
+                if os.path.lexists(target):
+                    raise FileExistsError(errno.EEXIST, "it exists") from None
+                os.replace(tmp, target)
+        sync_folder(folder)
+    finally:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+# -- the file form ---------------------------------------------------------------------------------------------------
+
+def output_target(name: str, replace: bool) -> Tuple[str, str, bool]:
+    """(folder, file name, whether it exists) of `backup -o FILE`, checked before the server is asked: the folder
+    exists, and FILE is absent, or a regular file with --replace; a symbolic link is refused even then."""
+    folder, base = os.path.split(name)
+    folder = folder or "."
+    if not base or base in (".", ".."):
+        raise Fail("usage", f"-o {clean(name)} names no file")
+    if not os.path.isdir(folder):
+        raise Fail("usage", f"the folder of {clean(name)} does not exist")
+    try:
+        st = os.lstat(name)
+    except FileNotFoundError:
+        return folder, base, False
+    except OSError as e:
+        raise Fail("usage", f"cannot look at {clean(name)}: {os_reason(e)}") from None
+    if stat.S_ISLNK(st.st_mode):
+        raise Fail("usage", f"{clean(name)} is a symbolic link; coffer does not write through one: name the file "
+                            "itself, or remove the link")
+    if not stat.S_ISREG(st.st_mode):
+        raise Fail("usage", f"{clean(name)} exists and is not a regular file")
+    if not replace:
+        raise Fail("usage", f"{clean(name)} exists: give --replace to replace it (the new backup is written whole "
+                            "under a temporary name and then renamed over it)")
+    return folder, base, True
+
+
+def cmd_backup(args: argparse.Namespace, client: Client, out: Output) -> int:
+    paths = [check_path(p) for p in args.paths]
+    if args.dir is not None:
+        if args.history:
+            raise Fail("usage", "a directory backup carries no history (design.md section 6): use -o FILE with "
+                                "--history")
+        out.err(backup_to_folder(args.dir, paths, args.replace, client, out))
+        return 0
+    if args.output == "-":
+        if out.stdout_is_terminal():
+            raise Fail("usage", "-o - writes the backup file to standard output, which is a terminal: redirect it "
+                                "to a file or a pipe (a document's text is written as it is, not escaped)")
+        target = None
+    else:
+        target = output_target(args.output, args.replace)
+    query = [("path", p) for p in paths] + ([("history", "1")] if args.history else [])
+    data = bulk(client, out, "GET", "backup", query).data
+    collections = check_backup(data, args.history)
+    text = dump(data, shown=False)
+    if client.profile.token in text:
+        raise token_in_backup(collections, client.profile.token)
+    if target is None:
+        out.where = "the backup"
+        out.out(text)
+        return 0
+    folder, name, existed = target
+    try:
+        write_atomic(folder, name, (text + "\n").encode("utf-8"), args.replace)
+    except FileExistsError:
+        raise Fail("usage", f"{clean(args.output)} appeared while the backup was made, and was left as it is: give "
+                            "--replace to replace it") from None
+    except OSError as e:
+        raise Fail("output_failed", f"could not write {clean(args.output)}: {os_reason(e)}; nothing was written "
+                                    "under its name") from None
+    documents = sum(len(d) for _, d in collections)
+    out.err(f"wrote the backup of {len(collections)} collections and {documents} documents"
+            f"{' with every version' if args.history else ''} to {clean(args.output)} (made at "
+            f"{clean(data.get('made_at'))}){', replacing the file that was there' if existed else ''}")
+    return 0
+
+
+# -- the directory form ----------------------------------------------------------------------------------------------
+
+def layout_problems(collections: Sequence[str], documents: Sequence[str], windows: bool) -> List[str]:
+    """Why these collections and documents cannot each have a name of their own in a directory backup (a document's
+    file is its path and ".json", under folders named by its collection's path): two of the names would be the same
+    once case and trailing dots are ignored, as some file systems do (a file and a folder, or a folder and the index
+    file); and, on Windows, a name it reserves for a device (con, nul, com1, ...) or one ending in a dot."""
+    names: Dict[str, Set[Tuple[str, str]]] = {}
+
+    def add(rel: str, kind: str) -> None:
+        key = "/".join(s.lower().rstrip(". ") for s in rel.split("/"))
+        names.setdefault(key, set()).add((kind, rel))
+    add(INDEX_NAME, "index file")
+    for c in collections:
+        segments = c.split("/")
+        for i in range(1, len(segments) + 1):
+            add("/".join(segments[:i]), "folder")
+    for d in documents:
+        segments = d.split("/")
+        for i in range(1, len(segments)):
+            add("/".join(segments[:i]), "folder")
+        add(d + ".json", "file")
+    problems = []
+    for _, found in sorted(names.items()):
+        if len(found) > 1:
+            problems.append(" and ".join(f"the {kind} {clean(rel)}" for kind, rel in sorted(found)) +
+                            " would have the same name")
+    if windows:
+        for rel in sorted({rel for found in names.values() for _, rel in found}):
+            bad = [s for s in rel.split("/") if s.split(".")[0] in WINDOWS_DEVICES or s.endswith(".")]
+            if bad:
+                problems.append(f"{clean(rel)}: Windows cannot have a file or folder named {clean(bad[0])}")
+    return problems
+
+
+class Index:
+    """The index of a directory backup (design.md §6): the collections, and each document's version, etag and the
+    sha256 of its file as coffer wrote it."""
+
+    def __init__(self, collections: Set[str], documents: Dict[str, Dict[str, Any]]):
+        self.collections, self.documents = collections, documents
+
+
+def read_index(root: str) -> Optional[Index]:
+    """The folder's index, checked; None when there is none. A malformed one is a usage error: coffer cannot tell
+    then which files it wrote."""
+    where = clean(os.path.join(root, INDEX_NAME))
+    try:
+        raw = read_regular(os.path.join(root, INDEX_NAME), MAX_FILE)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as e:
+        raise Fail("usage", f"cannot read the index {where}: {os_reason(e)}") from None
+    problem = None
+    try:
+        data = parse_json(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        data, problem = None, "it is not valid JSON, or gives a key twice"
+    cols = data.get("collections") if isinstance(data, dict) else None
+    docs = data.get("documents") if isinstance(data, dict) else None
+    if problem:
+        pass
+    elif not isinstance(data, dict) or set(data) != {"format", "collections", "documents"} \
+            or data["format"] != INDEX_FORMAT:
+        problem = f'it must hold "format": "{INDEX_FORMAT}", "collections" and "documents", and nothing else'
+    elif not isinstance(cols, list) or not all(is_valid_path(c) for c in cols):
+        problem = "its collections must be a list of paths"
+    elif not isinstance(docs, dict) or not all(
+            is_valid_path(p, document=True) and isinstance(e, dict) and set(e) == {"version", "etag", "sha256"}
+            and isinstance(e["version"], Number) and _WHOLE.fullmatch(e["version"].text)
+            and isinstance(e["etag"], str) and _ETAG.fullmatch(e["etag"])
+            and isinstance(e["sha256"], str) and re.fullmatch(r"[0-9a-f]{64}", e["sha256"])
+            for p, e in docs.items()):
+        problem = 'each of its documents must be a path with {"version", "etag", "sha256"}'
+    if problem:
+        raise Fail("usage", f"the index {where} is not one coffer wrote, or was edited badly: {problem}; repair it "
+                            "from git, or remove it (every file then counts as not written by coffer)")
+    return Index(set(cols), {p: {"version": int(e["version"].text), "etag": e["etag"], "sha256": e["sha256"]}
+                             for p, e in docs.items()})
+
+
+def entry_kind(root: str, rel: str, names: Dict[str, Set[str]]) -> str:
+    """What is at root/rel, judged without following a symbolic link anywhere below root: "missing", "file" (a regular
+    file), "folder", or what is in the way: "link" (a symbolic link at rel or at a folder above it), "other" (neither a
+    regular file nor a folder), "case" (a name found only when case is ignored). `names` caches each folder's names."""
+    parts = rel.split("/")
+    folder = root
+    for i, name in enumerate(parts):
+        here = os.path.join(folder, name)
+        try:
+            st = os.lstat(here)
+        except FileNotFoundError:
+            return "missing"
+        if folder not in names:
+            names[folder] = set(os.listdir(folder))
+        if name not in names[folder]:
+            return "case"
+        if stat.S_ISLNK(st.st_mode):
+            return "link"
+        if i == len(parts) - 1:
+            return "file" if stat.S_ISREG(st.st_mode) else "folder" if stat.S_ISDIR(st.st_mode) else "other"
+        if not stat.S_ISDIR(st.st_mode):
+            return "other"
+        folder = here
+    return "missing"
+
+
+def same_value(raw: bytes, body: Any) -> bool:
+    """Whether a file's JSON is the same value as `body` (key order and white space aside)."""
+    try:
+        return parse_json(raw.decode("utf-8")) == body
+    except (UnicodeDecodeError, ValueError, RecursionError):
+        return False
+
+
+def ensure_folders(root: str, parts: Sequence[str]) -> str:
+    """root/parts..., each folder made private (mode 700) when missing; a link or a file in the way is an error."""
+    folder = root
+    for name in parts:
+        folder = os.path.join(folder, name)
+        try:
+            os.mkdir(folder, 0o700)
+        except FileExistsError:
+            if not stat.S_ISDIR(os.lstat(folder).st_mode):
+                raise NotADirectoryError(errno.ENOTDIR, "a symbolic link or a file is in the way") from None
+    return folder
+
+
+def remove_empty_folders(root: str, rel: str) -> None:
+    """Remove the folders above root/rel that are now empty, up to root (rmdir removes only an empty folder)."""
+    parts = rel.split("/")[:-1]
+    for i in range(len(parts), 0, -1):
+        try:
+            os.rmdir(os.path.join(root, *parts[:i]))
+        except OSError:
+            return
+
+
+def backup_to_folder(root: str, paths: Sequence[str], replace: bool, client: Client, out: Output) -> str:
+    """Back the paths up into the folder `root` (design.md §6, §9): each document's body in its own file, plus the
+    index. Every check is made before anything is written; then the document files are written, the files of
+    documents gone from the store removed, and the index written last. Returns the line that says what was done."""
+    shown = clean(root)
+    try:
+        exists = stat.S_ISDIR(os.stat(root).st_mode)
+        if not exists:
+            raise Fail("usage", f"{shown} is not a folder")
+    except FileNotFoundError:
+        exists = False
+        if not os.path.isdir(os.path.dirname(os.path.abspath(root))):
+            raise Fail("usage", f"the folder above {shown} does not exist") from None
+    except OSError as e:
+        raise Fail("usage", f"cannot look at {shown}: {os_reason(e)}") from None
+    index = read_index(root) if exists else None
+    old_docs = index.documents if index else {}
+    old_cols = index.collections if index else set()
+
+    data = bulk(client, out, "GET", "backup", [("path", p) for p in paths]).data
+    collections = check_backup(data, False)
+    if client.profile.token in dump(data, shown=False):
+        raise token_in_backup(collections, client.profile.token)
+    new_docs: Dict[str, Tuple[bytes, Dict[str, Any], Any]] = {}
+    for _, documents in collections:
+        for d in documents:
+            content = (dump(d["body"], shown=False, indent=2) + "\n").encode("utf-8")
+            new_docs[d["path"]] = (content, {"version": version_of(d), "etag": etag_of(d), "sha256": sha256(content)},
+                                   d["body"])
+    kept_docs = {p: e for p, e in old_docs.items() if not at_or_below(p, paths)}
+    all_cols = {c for c in old_cols if not at_or_below(c, paths)} | {c for c, _ in collections}
+    all_docs = sorted(set(kept_docs) | set(new_docs))
+    problems = layout_problems(sorted(all_cols), all_docs, os.name == "nt")
+    if problems:
+        raise Fail("usage", f"these paths cannot be backed up into a folder; nothing was written to {shown} (-o FILE "
+                            "writes one file instead)", listed(problems, None))
+
+    names: Dict[str, Set[str]] = {}
+    writes: List[Tuple[str, bytes, bool]] = []        # (file, content, whether it replaces a file)
+    removals: List[str] = []
+    refused: List[str] = []
+    replaced: List[str] = []
+    unchanged = 0
+    for path in sorted(new_docs):
+        content, _, body = new_docs[path]
+        rel = path + ".json"
+        kind = entry_kind(root, rel, names) if exists else "missing"
+        if kind == "missing":
+            writes.append((rel, content, False))
+            continue
+        if kind != "file":
+            refused.append(f"{clean(rel)}: {FOLDER_KIND[kind]}")
+            continue
+        try:
+            existing = read_regular(os.path.join(root, rel), MAX_FILE)
+        except (OSError, ValueError) as e:
+            refused.append(f"{clean(rel)}: cannot read it: {os_reason(e)}")
+            continue
+        if existing == content:
+            unchanged += 1
+            continue
+        old = old_docs.get(path)
+        if (old is not None and sha256(existing) == old["sha256"]) or same_value(existing, body):
+            writes.append((rel, content, True))
+        elif replace:
+            writes.append((rel, content, True))
+            replaced.append(clean(rel))
+        elif old is not None:
+            refused.append(f"{clean(rel)}: edited since coffer wrote it, and different from the store's document")
+        else:
+            refused.append(f"{clean(rel)}: not written by coffer (the index does not name it)")
+    left: List[str] = []
+    for path in sorted(set(old_docs) - set(kept_docs) - set(new_docs)):     # under the paths, gone from the store
+        rel = path + ".json"
+        kind = entry_kind(root, rel, names)
+        if kind == "missing":
+            continue
+        if kind != "file":
+            left.append(f"{clean(rel)} ({FOLDER_KIND[kind]})")
+            continue
+        try:
+            existing = read_regular(os.path.join(root, rel), MAX_FILE)
+        except (OSError, ValueError) as e:
+            refused.append(f"{clean(rel)}: cannot read it: {os_reason(e)}")
+            continue
+        if sha256(existing) == old_docs[path]["sha256"]:
+            removals.append(rel)
+        elif replace:
+            removals.append(rel)
+            replaced.append(clean(rel) + " (removed: its document is gone from the store)")
+        else:
+            refused.append(f"{clean(rel)}: its document is gone from the store, and the file was edited since coffer "
+                           "wrote it")
+    if refused:
+        raise Fail("usage", f"nothing was written to {shown}: {len(refused)} files are in the way; look at them, then "
+                            "give --replace to replace them", listed(refused, None))
+    if exists:       # files beside the documents that coffer did not write: left alone, and said
+        for c, _ in collections:
+            folder = os.path.join(root, *c.split("/"))
+            if entry_kind(root, c, names) == "folder":
+                left += [clean(c + "/" + n) for n in sorted(os.listdir(folder)) if n.endswith(".json")
+                         and not n.startswith(".") and c + "/" + n[:-5] not in new_docs
+                         and c + "/" + n not in removals]
+
+    documents = {p: kept_docs[p] if p in kept_docs else new_docs[p][1] for p in all_docs}
+    index_bytes = (dump({"format": INDEX_FORMAT, "collections": sorted(all_cols), "documents": documents},
+                        shown=False, indent=2) + "\n").encode("utf-8")
+    done_files, at = 0, shown
+    try:
+        if not exists:
+            os.mkdir(root, 0o700)
+        for rel, content, overwrite in writes:
+            at = clean(os.path.join(root, rel))
+            folder = ensure_folders(root, rel.split("/")[:-1])
+            write_atomic(folder, rel.split("/")[-1], content, overwrite)
+            done_files += 1
+        for rel in removals:
+            at = clean(os.path.join(root, rel))
+            os.unlink(os.path.join(root, rel))
+            remove_empty_folders(root, rel)
+        at = clean(os.path.join(root, INDEX_NAME))
+        try:
+            same_index = read_regular(os.path.join(root, INDEX_NAME), MAX_FILE) == index_bytes
+        except FileNotFoundError:
+            same_index = False
+        if not same_index:
+            write_atomic(root, INDEX_NAME, index_bytes, True)
+    except (OSError, ValueError) as e:
+        raise Fail("output_failed", f"could not write {at}: {os_reason(e)}; {done_files} of {len(writes)} files were "
+                                    "written and the index was not updated: run the backup again, which completes "
+                                    "it") from None
+    summary = (f"backed up {len(collections)} collections and {len(new_docs)} documents into {shown}: "
+               f"{len(writes)} files written, {unchanged} unchanged, {len(removals)} removed (their documents are "
+               "gone from the store)")
+    if replaced:
+        summary += "\n  replaced with --replace:\n" + "\n".join(listed(replaced, None))
+    if left:
+        summary += "\n  left alone, not written by coffer:\n" + "\n".join(listed(left))
+    return summary
+
+
+# -- restore ---------------------------------------------------------------------------------------------------------
+
+def _fields(value: Any, allowed: Set[str], what: str, name: str) -> Dict[str, Any]:
+    """An object of a restore file's envelope as a dict: no key twice, no history, no key a backup file lacks."""
+    if not isinstance(value, Pairs):
+        raise Fail("usage", f"{name} is not a coffer backup file: {what} is not an object")
+    keys = [k for k, _ in value]
+    if "versions" in keys or "dropped_at" in keys:
+        raise Fail("usage", f"{name} {HISTORY_NOT_BUILT}")
+    if "deleted" in keys:
+        raise Fail("usage", f"{name} holds a deleted document ({what}); a restore never deletes")
+    twice = sorted({k for k in keys if keys.count(k) > 1})
+    if twice:
+        raise Fail("usage", f"{name}: {what} gives the key {clean(twice[0])} twice")
+    unknown = [k for k in keys if k not in allowed]
+    if unknown:
+        raise Fail("usage", f"{name}: {what} holds {clean(unknown[0])}, which a backup file does not have")
+    return dict(value)
+
+
+def restore_from_file(raw: bytes, name: str) -> Collections:
+    """The collections of a restore file, checked as far as the tool needs (design.md §6): UTF-8 without a byte order
+    mark, valid JSON (NaN and Infinity are not), the envelope's keys, and no history. Each body is kept as compact
+    JSON with its numbers exactly as written; the service judges the rest."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Fail("usage", f"{name} is not UTF-8 text") from None
+    if text.startswith("\U0000feff"):
+        raise Fail("usage", f"{name} starts with a byte order mark, which Coffer refuses: remove it")
+    try:
+        value = parse_json(text, keep_pairs=True)
+        if depth(value) > MAX_DEPTH + 8:
+            raise RecursionError
+    except RecursionError:
+        raise Fail("usage", f"{name} nests too deeply") from None
+    except ValueError as e:
+        raise Fail("usage", f"{name} is not valid JSON: {clean(e)}") from None
+    top = _fields(value, {"format", "made_at", "collections"}, "the file", name)
+    if top.get("format") != BACKUP_FORMAT or not isinstance(top.get("collections"), list):
+        raise Fail("usage", f'{name} is not a coffer backup file: it needs "format": "{BACKUP_FORMAT}" and a list '
+                            '"collections"')
+    result: Collections = []
+    for i, c in enumerate(top["collections"]):
+        fields = _fields(c, {"path", "documents"}, f"collections[{i}]", name)
+        if not isinstance(fields.get("path"), str) or not isinstance(fields.get("documents"), list):
+            raise Fail("usage", f'{name}: collections[{i}] needs a "path" and a list "documents"')
+        documents = []
+        for j, d in enumerate(fields["documents"]):
+            what = f"collections[{i}].documents[{j}]"
+            df = _fields(d, {"path", "body", "etag", "version", "written_at", "writer", "writer_id"}, what, name)
+            if "path" not in df or "body" not in df:
+                raise Fail("usage", f'{name}: {what} needs a "path" and a "body"')
+            etag = df.get("etag")
+            if "etag" in df and not (isinstance(etag, str) and _ETAG.fullmatch(etag)):
+                raise Fail("usage", f"{name}: the etag of {what} is not a version and 8 hexadecimal digits")
+            documents.append((df["path"], etag, dump(df["body"], shown=False).encode("utf-8")))
+        result.append((fields["path"], documents))
+    return result
+
+
+def folder_documents(root: str) -> Tuple[List[Tuple[str, str, str]], List[Tuple[str, str]], List[str]]:
+    """The documents of a directory backup: ((document path, file, file's name in the folder), ...), the entries that
+    stop a restore ((name, why), ...) and the names ignored. Read without following a symbolic link: only regular
+    files whose name ends in ".json", inside at least one folder; nothing whose name starts with "." (so not .git) and
+    nothing below it; not the index. A symbolic link stops the restore, and so does a ".json" name that is not a
+    document's path. Folders deeper than a path can be are not entered."""
+    found, bad, ignored = [], [], []
+    stack: List[Tuple[str, List[str]]] = [(root, [])]
+    while stack:
+        folder, parts = stack.pop()
+        with os.scandir(folder) as it:
+            entries = sorted(it, key=lambda e: e.name)
+        for e in entries:
+            rel = "/".join(parts + [e.name])
+            if e.name.startswith(".") or (not parts and e.name == INDEX_NAME):
+                continue
+            if e.is_symlink():
+                bad.append((rel, "a symbolic link, which coffer does not follow"))
+            elif e.is_dir(follow_symlinks=False):
+                if len(rel) < 200:
+                    stack.append((e.path, parts + [e.name]))
+            elif not e.name.endswith(".json") or not parts:
+                ignored.append(rel)
+            elif not e.is_file(follow_symlinks=False):
+                bad.append((rel, "not a regular file"))
+            elif not is_valid_path(rel[:-5], document=True):
+                bad.append((rel, f"its name, without .json, is not a document's path: a path is {PATH_RULE}"))
+            else:
+                found.append((rel[:-5], e.path, rel))
+    found.sort()
+    return found, bad, ignored
+
+
+def restore_from_folder(root: str, roots: Sequence[str], token: str, out: Output) -> Collections:
+    """The collections of a directory backup to restore (design.md §6): each document's etag from the index, or none
+    when the index does not name its file (it can then create a document but never overwrite one without --force);
+    and the collections the index names, narrowed to `roots`. Every file that cannot be restored stops the restore
+    before anything is sent, each named."""
+    shown = clean(root)
+    if not os.path.isdir(root):
+        raise Fail("usage", f"{shown} is not a folder")
+    index = read_index(root)
+    found, bad, ignored = folder_documents(root)
+    if roots:
+        found = [f for f in found if at_or_below(f[0], roots)]
+        bad = [(rel, why) for rel, why in bad
+               if at_or_below(rel[:-5] if rel.endswith(".json") else rel, roots)
+               or any(r.startswith(rel + "/") for r in roots)]
+    problems = [f"{clean(rel)}: {why}" for rel, why in bad]
+    bodies: Dict[str, bytes] = {}
+    for path, file, rel in found:
+        try:
+            body = document_from_bytes(read_regular(file, MAX_FILE), clean(rel))
+        except Fail as e:
+            problems.append(e.message)
+            continue
+        except (OSError, ValueError) as e:
+            problems.append(f"{clean(rel)}: cannot read it: {os_reason(e)}")
+            continue
+        if token.encode("ascii") in body:
+            problems.append(f"{clean(rel)} holds the token this tool is using: a token stored in a document is exposed "
+                            "to everyone who can read it; remove it, and revoke the token if the folder was shared")
+            continue
+        bodies[path] = body
+    if problems:
+        raise Fail("usage", f"nothing was sent: {len(problems)} entries of {shown} cannot be restored",
+                   listed(problems, None))
+    if index is None:
+        out.err(f"coffer: {shown} has no {INDEX_NAME}: every file counts as having no etag, so it can create a "
+                "document but never overwrite one without --force")
+    else:
+        missing = sorted(p for p in index.documents if p not in bodies and (not roots or at_or_below(p, roots)))
+        if missing:
+            out.err("coffer: the index names files that are not in the folder; their documents are not restored:")
+            for line in listed([clean(p + ".json") for p in missing]):
+                out.err(line)
+    if ignored:
+        out.err(f"coffer: ignored {len(ignored)} files that are not documents (not .json, or at the top of the "
+                "folder):")
+        for line in listed([clean(n) for n in ignored], 10):
+            out.err(line)
+    cols = {p.rpartition("/")[0] for p in bodies}
+    if index is not None:
+        cols |= {c for c in index.collections if not roots or at_or_below(c, roots)}
+    nested = sorted(c for c in cols if any("/".join(c.split("/")[:i]) in cols for i in range(1, c.count("/") + 1)))
+    if nested:
+        raise Fail("usage", f"nothing was sent: {shown} holds collections one below another, which cannot both "
+                            "exist: " + ", ".join(clean(c) for c in nested))
+    etags = index.documents if index else {}
+    return [(c, [(p, etags[p]["etag"] if p in etags else None, bodies[p]) for p in sorted(bodies)
+                 if p.rpartition("/")[0] == c]) for c in sorted(cols)]
+
+
+def narrow(collections: Collections, roots: Sequence[str]) -> Collections:
+    """Only the collections, and the documents, at or below one of `roots`."""
+    result: Collections = []
+    for c, documents in collections:
+        if at_or_below(c, roots):
+            result.append((c, documents))
+        else:
+            chosen = [d for d in documents if at_or_below(d[0], roots)]
+            if chosen:
+                result.append((c, chosen))
+    return result
+
+
+def restore_body(collections: Collections) -> bytes:
+    """The restore file to send: compact, each body as it was read (compact, numbers exactly as written)."""
+    parts = []
+    for c, documents in collections:
+        docs = [b'{"path":' + dump(path, shown=False).encode("utf-8")
+                + (b',"etag":' + dump(etag, shown=False).encode("utf-8") if etag is not None else b"")
+                + b',"body":' + body + b"}" for path, etag, body in documents]
+        parts.append(b'{"path":' + dump(c, shown=False).encode("utf-8") + b',"documents":[' + b",".join(docs) + b"]}")
+    return b'{"format":"' + BACKUP_FORMAT.encode("ascii") + b'","collections":[' + b",".join(parts) + b"]}"
+
+
+REPORT_KEYS = {"collections": ("created", "missing", "dropped", "clash"),
+               "documents": ("created", "updated", "unchanged", "skipped", "newer", "conflicts")}
+
+
+def check_report(report: Any) -> Dict[str, Any]:
+    if not isinstance(report, dict):
+        raise bad_answer("the restore's report is not an object")
+    for part, keys in REPORT_KEYS.items():
+        lists = report.get(part)
+        if not isinstance(lists, dict) or not all(isinstance(lists.get(k), list) for k in keys):
+            raise bad_answer(f"the restore's report has no {part} lists")
+    for entry in report["collections"]["clash"] + report["documents"]["conflicts"]:
+        if not isinstance(entry, dict):
+            raise bad_answer("a clash or conflict in the restore's report is not an object")
+    return report
+
+
+def report_lines(report: Dict[str, Any], args: argparse.Namespace) -> List[str]:
+    """The restore's report for a person (design.md §6): what happened to each collection and document, never a
+    body, and what to do next."""
+    cols, docs = report["collections"], report["documents"]
+    dry, stopped = report.get("dry_run") is True, report.get("stopped") is True
+    if stopped:
+        lines = ["the restore stopped and wrote nothing" + (" (a dry run)" if dry else "")]
+    elif dry:
+        lines = ["dry run: the restore would be applied as below; nothing was written"]
+    else:
+        lines = ["the restore was applied"]
+
+    def section(title: str, items: List[Any], why: str = "") -> None:
+        if items:
+            lines.append(f"{title} ({len(items)}){why}:")
+            lines.extend("  " + clean(i) for i in items)
+    section("collections created", cols["created"])
+    section("collections missing", cols["missing"], ", which only an admin token creates, and not with --no-create")
+    section("collections dropped", cols["dropped"], ", which a restore never writes into (coffer collections undrop "
+                                                    "brings one back)")
+    if cols["clash"]:
+        lines.append(f"collections whose path clashes with an existing one ({len(cols['clash'])}):")
+        lines.extend(f"  {clean(c.get('path'))} clashes with {clean(c.get('collection'))}" for c in cols["clash"])
+    section("documents created", docs["created"])
+    section("documents updated", docs["updated"])
+    if docs["unchanged"]:
+        lines.append(f"documents unchanged: {len(docs['unchanged'])}")
+    section("documents skipped", docs["skipped"], ", left alone by --skip-existing")
+    section("documents where the store is newer", docs["newer"], ", left alone: not edited in the file, and changed "
+                                                                 "in the store since the version it came from")
+    if docs["conflicts"]:
+        lines.append(f"documents in conflict ({len(docs['conflicts'])}), changed in the store since the version the "
+                     "file came from, and edited in the file or without an etag; what the store holds now:")
+        for c in docs["conflicts"]:
+            now = c.get("current") if isinstance(c.get("current"), dict) else {}
+            lines.append(f"  {clean(c.get('path'))}: version {clean(now.get('version'))}, etag "
+                         f"{clean(now.get('etag'))}, written_at {clean(now.get('written_at'))}, writer_id "
+                         f"{clean(now.get('writer_id'))}, writer {clean(now.get('writer'))}"
+                         + (" (deleted)" if now.get("deleted") is True else ""))
+    if dry:
+        lines.append("note: a dry run writes nothing, and the real restore can still be refused: by the write limit "
+                     "for a token that is not an admin's (429), which a dry run does not count, and when the database "
+                     "is full (507), which a dry run does not check (design.md section 5)")
+    if stopped and docs["conflicts"]:
+        lines.append("note: --force writes the file over the conflicts; coffer history PATH shows what changed")
+    if args.force and docs["newer"]:
+        lines.append("note: --force writes over conflicts only and does not roll the store back to the file, so the "
+                     "documents where the store is newer were left alone. To put the file's content back: coffer "
+                     "restore-version PATH VERSION for one document, or restore with the etags taken out (in a folder, "
+                     "the documents' entries removed from coffer-backup.json) together with --force (design.md "
+                     "section 6)")
+    return lines
+
+
+def cmd_restore(args: argparse.Namespace, client: Client, out: Output) -> int:
+    """Load a backup file or a directory backup (design.md §6, §9), all or nothing, and print the report."""
+    if args.dir is None:
+        if not args.items:
+            raise Fail("usage", "name the backup file to restore (- for standard input), or --dir DIR")
+        if args.no_refresh:
+            raise Fail("usage", "--no-refresh goes with --dir")
+        source, roots = args.items[0], [check_path(p) for p in args.items[1:]]
+        name = "standard input" if source == "-" else clean(source)
+        collections = restore_from_file(read_input(source), name)
+        if roots:
+            collections = narrow(collections, roots)
+    else:
+        name = clean(args.dir)
+        roots = [check_path(p) for p in args.items]
+        collections = restore_from_folder(args.dir, roots, client.profile.token, out)
+    for r in roots:
+        if not narrow(collections, [r]):
+            raise Fail("usage", f"nothing in {name} is at or below {clean(r)}")
+    if not collections:
+        raise Fail("usage", f"{name} holds nothing to restore")
+    body = restore_body(collections)
+    token = client.profile.token.encode("ascii")
+    if token in body:
+        holders = [clean(p) for _, documents in collections for p, _, b in documents if token in b]
+        raise Fail("usage", "the file holds the token this tool is using, so it was not sent: a token stored in a "
+                            "document is exposed to everyone who can read it; remove it, and revoke the token if the "
+                            "file was shared", ["the documents that hold it:"] + listed(holders or ["(not in a body)"]))
+    entries = len(collections) + sum(len(d) for _, d in collections)
+    if not args.no_local_limits and (len(body) > RESTORE_BYTES or entries > RESTORE_ENTRIES):
+        sizes = [f"  {clean(c)}: {len(d)} documents, {sum(len(b) for _, _, b in d)} bytes" for c, d in collections]
+        raise Fail("too_large", f"this restore is {len(body)} bytes with {entries} collections and documents "
+                                f"together, more than one restore takes under the service's default limits "
+                                f"({RESTORE_BYTES} bytes, {RESTORE_ENTRIES} collections and documents); nothing was "
+                                "sent. Restore part of it at a time by naming collections or subtrees after the file "
+                                "or folder, such as: coffer restore --dir DIR games/sheets",
+                   ["the collections:"] + sizes +
+                   ["(this check is only a convenience: a server set to larger limits takes more, and "
+                    "--no-local-limits skips it)"])
+    query = [(option, "1") for option, given in (("dry_run", args.dry_run), ("skip_existing", args.skip_existing),
+                                                  ("no_create", args.no_create), ("force", args.force)) if given]
+    out.where = "the restore's report (a document's path or a writer's label)"
+    try:
+        data = bulk(client, out, "POST", "restore", query, body).data
+        report, status = check_report(data), 200
+    except ApiFail as e:
+        if e.status == 409 and e.error == "restore_stopped":
+            data, status = e.data, 409
+            report = check_report(e.data.get("report"))
+        else:
+            if e.status == 413 and "problems" not in e.data:
+                e.lines.append("coffer's own check uses the service's default limits, and this server's are smaller: "
+                               "restore part of it at a time by naming collections or subtrees")
+            raise
+    if args.json:
+        out.json(data)
+    else:
+        for line in report_lines(report, args):
+            out.out(line)
+    if status == 409:
+        return EXIT["restore_stopped"]
+    if args.dir is not None and not args.dry_run and not args.no_refresh:
+        refresh_folder(args.dir, [c for c, _ in collections], client, out)
+    return 0
+
+
+def refresh_folder(root: str, paths: Sequence[str], client: Client, out: Output) -> None:
+    """After a restore from a folder that the server applied, back the restored collections up into it again, so that
+    its index holds the new versions and each file is as the store returns it (design.md §6). A restored file equals
+    the store's document in value, so it is not taken for an edit. A failure here leaves the restore applied and the
+    folder stale: a warning, not a failed restore."""
+    try:
+        summary = backup_to_folder(root, paths, False, client, out)
+    except Fail as e:
+        out.err(f"coffer: warning: the restore was applied, but refreshing the folder from the store failed, so the "
+                f"folder is stale (its index holds the versions from before the restore): run coffer backup --dir "
+                f"{clean(root)} again before editing these files again. What failed: {e.message}")
+        for line in e.lines:
+            out.err("  " + line)
+        return
+    out.err("refreshed the folder from the store, so that its index holds the new versions: " + summary)
+
+
 # -- the command line ------------------------------------------------------------------------------------------------
 
 class Parser(argparse.ArgumentParser):
@@ -1322,6 +2208,48 @@ def build_parser() -> Parser:
              "put an older version back as a new version on top (fails rather than cover a concurrent write)")
     p.add_argument("path")
     p.add_argument("version")
+
+    p = leaf(sub, "backup", cmd_backup,
+             "back up collections or subtrees into one file (-o FILE, - for standard output) or into a folder of one "
+             "file per document and an index, for a git repository (--dir DIR). Nothing is written over a file "
+             "coffer did not write, or one edited since, without --replace; a backup holding the token in use is not "
+             "written at all (exit 6). Files are created readable by you only. A large backup over a slow link may "
+             "need a longer --timeout.")
+    p.add_argument("paths", nargs="+", metavar="PATH", help="a collection or a subtree, such as games/sheets or games")
+    target = p.add_mutually_exclusive_group(required=True)
+    target.add_argument("-o", "--output", metavar="FILE", help="the backup file to write (- for standard output)")
+    target.add_argument("--dir", metavar="DIR",
+                        help="the folder to write: a file of the body for each document, and coffer-backup.json with "
+                             "each version and etag; a second backup updates it and removes the files of documents "
+                             "gone from the store")
+    p.add_argument("--history", action="store_true", help="every version of each document (admin token, admin "
+                                                          "instance; -o only; loading one is not built yet)")
+    p.add_argument("--replace", action="store_true",
+                   help="replace an existing FILE; in a folder, replace or remove files coffer did not write or that "
+                        "were edited since (each is named)")
+
+    p = leaf(sub, "restore", cmd_restore,
+             "load a backup file (coffer restore FILE [PATH ...]) or a folder (coffer restore --dir DIR [PATH ...]), "
+             "all or nothing, and print what happened to each document; PATHs restore only the collections or "
+             "documents at or below them. From a folder, each etag comes from its index, and a file the index does "
+             "not name can create a document but never overwrite one without --force; once applied, the folder is "
+             "backed up again so that its index holds the new versions.")
+    p.add_argument("items", nargs="*", metavar="FILE_OR_PATH",
+                   help="the backup file (- for standard input), then any PATHs; with --dir, PATHs only")
+    p.add_argument("--dir", metavar="DIR", help="restore a directory backup")
+    p.add_argument("--dry-run", action="store_true", help="say what would happen and write nothing (the real "
+                                                          "restore can still be refused by the write limit)")
+    p.add_argument("--no-create", action="store_true", help="stop rather than create a missing collection")
+    how = p.add_mutually_exclusive_group()
+    how.add_argument("--skip-existing", action="store_true", help="leave every existing document alone")
+    how.add_argument("--force", action="store_true",
+                     help="write the file over conflicting documents; it does NOT roll back documents where the "
+                          "store is newer than an unedited file (design.md section 6 says how to do that)")
+    p.add_argument("--no-local-limits", action="store_true",
+                   help="skip coffer's check against the service's default limits (16 MiB, 10000 collections and "
+                        "documents), only a convenience, for a server set to larger ones")
+    p.add_argument("--no-refresh", action="store_true", help="with --dir: leave the folder as it is after the "
+                                                             "restore (its index then holds the old versions)")
 
     leaf(sub, "whoami", cmd_whoami, "show this token's id, label, scopes and expiry, and the server used")
     return parser

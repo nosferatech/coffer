@@ -411,7 +411,7 @@ coffer restore-version games/sheets/alice 7
 | 5 | `bad_answer` | the answer is not usable: a redirect, not JSON, malformed, or an unexpected status |
 | 6 | `token_in_output` | the answer holds the token in use, so nothing was printed (revoke a stored token) |
 | 7 | `secret_not_shown` | a token was minted but its secret could not be written: revoke it (id on stderr) |
-| 8 | `output_failed` | standard output could not be written: closed, disk full, or file too large |
+| 8 | `output_failed` | standard output, or a file the tool writes, could not be written: closed, disk full, no permission, or file too large |
 | 10 | `bad_request` | the server refused the request as malformed (400, 411, 428) |
 | 11 | `unauthorized` | the token is missing, unknown, revoked or expired (401) |
 | 12 | `forbidden` | the token may not do this, or the instance does not serve admin (403) |
@@ -422,6 +422,7 @@ coffer restore-version games/sheets/alice 7
 | 17 | `rate_limited` | too many writes; the message says how many seconds to wait (429) |
 | 18 | `database_full` | the database is full until an admin makes room (507) |
 | 19 | `unavailable` | the service is busy or its database unavailable; try again (503, 408) |
+| 20 | `restore_stopped` | a restore stopped and wrote nothing: a conflict, or a missing, dropped or clashing collection (409); the report says which |
 | 130 | `interrupted` | interrupted (Ctrl-C) |
 
 ### Testing the tool

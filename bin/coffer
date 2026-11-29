@@ -95,7 +95,7 @@ _SIMPLE_ESCAPES = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\
 _MUST = re.compile('["\\\\\x00-\x1f\ud800-\udfff]')
 # Characters escaped in everything shown to a person: the above, DEL and the C1 controls (U+009B starts an escape
 # sequence on some terminals), and every non-ASCII character, which the slower check below then judges.
-_SHOWN = re.compile('["\\\\\x00-\x1f\x7f-￿]|[\U00010000-\U0010ffff]')
+_SHOWN = re.compile('["\\\\\x00-\x1f\x7f-\uffff]|[\U00010000-\U0010ffff]')
 
 
 def _unsafe(ch: str) -> bool:
@@ -223,17 +223,17 @@ def document_from_bytes(raw: bytes, name: str) -> bytes:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise Fail("usage", f"{name} is not UTF-8 text") from None
-    if text.startswith("﻿"):
+    if text.startswith("\ufeff"):
         raise Fail("usage", f"{name} starts with a byte order mark, which Coffer refuses: remove it")
     try:
         value = parse_json(text, keep_pairs=True)
-    except RecursionError:
+        if not isinstance(value, Pairs):
+            raise Fail("usage", f"{name} holds a JSON {_kind(value)}, not an object: a document is one JSON object")
+        return dump(value, shown=False).encode("utf-8")
+    except RecursionError:      # in the parser (before Python 3.14) or in dump
         raise Fail("usage", f"{name} nests too deeply (Coffer takes at most 100 levels)") from None
     except ValueError as e:
         raise Fail("usage", f"{name} is not valid JSON: {clean(e)}") from None
-    if not isinstance(value, Pairs):
-        raise Fail("usage", f"{name} holds a JSON {_kind(value)}, not an object: a document is one JSON object")
-    return dump(value, shown=False).encode("utf-8", "surrogatepass")
 
 
 def _kind(value: Any) -> str:
@@ -550,7 +550,7 @@ def describe_error(status: int, data: Dict[str, Any], headers: Dict[str, str]) -
     elif status == 429:
         wait = headers.get("retry-after", "")
         if re.fullmatch(r"[0-9]{1,6}", wait):
-            lines.append(f"try again in {wait} s")
+            lines.append(f"the server asks to wait {wait} s before the next write (Retry-After)")
     elif status == 404 and data.get("error") == "deleted":
         lines.append(f"the document is deleted: its newest version is {clean(data.get('version'))}, etag "
                      f"{clean(data.get('etag'))}")
@@ -913,7 +913,7 @@ def cmd_restore_version(args: argparse.Namespace, client: Client, out: Output) -
     if old.get("deleted") is True or "body" not in old:
         raise Fail("usage", f"version {number} of {clean(path)} is a deletion; to delete the document, use "
                             "coffer rm --if-match <etag>")
-    answer = write_document(client, path, dump(old["body"], shown=False).encode("utf-8", "surrogatepass"), current)
+    answer = write_document(client, path, dump(old["body"], shown=False).encode("utf-8"), current)
     undeleted = " (the document had been deleted)" if current.get("deleted") is True else ""
     return done(args, out, answer.data, f"restored version {number} of {clean(path)} as version "
                                         f"{clean(answer.data.get('version'))}, etag "

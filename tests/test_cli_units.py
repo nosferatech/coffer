@@ -24,8 +24,8 @@ def runs(fn, *args):
     raise AssertionError(f"{fn.__name__}{args} did not fail")
 
 
-UNSAFE = ["\x1b[2J", "\x07", "\r", "\n", "\x7f", "\x9b31m", "‮", "​", " ", " ", "﻿",
-          "", "\U000e0041"]
+UNSAFE = ["\x1b[2J", "\x07", "\r", "\n", "\x7f", "\x9b31m", "\u202e", "\u200b", "\u2028", "\u2029", "\ufeff",
+          "\ue000", "\U000e0041"]
 
 
 class EscapeTest(unittest.TestCase):
@@ -56,8 +56,8 @@ class EscapeTest(unittest.TestCase):
                 self.assertEqual(json.loads(written), {"s": text})
 
     def test_sent_json_writes_non_ascii_as_utf8(self):
-        self.assertEqual(cli.dump({"s": "é‮"}, shown=False), '{"s":"é‮"}')
-        self.assertEqual(cli.dump({"s": "é‮"}, shown=True), '{"s":"é\\u202e"}')
+        self.assertEqual(cli.dump({"s": "é\u202e"}, shown=False), '{"s":"é\u202e"}')
+        self.assertEqual(cli.dump({"s": "é\u202e"}, shown=True), '{"s":"é\\u202e"}')
         self.assertEqual(cli.dump(["\ud800"], shown=False), '["\\ud800"]')
 
 
@@ -92,7 +92,7 @@ class DocumentFileTest(unittest.TestCase):
             b"{\"a\": Infinity}": "not valid JSON", b"{\"a\": -Infinity}": "not valid JSON",
             b"[1, 2]": "array, not an object", b"\"text\"": "string, not an object", b"7": "number, not an object",
             b"null": "not an object", b"{\"a\": 1} x": "not valid JSON", b"": "not valid JSON",
-            b"{\"a\":" * 100000: "nests too deeply",
+            b"{\"a\":" * 100000 + b"1" + b"}" * 100000: "nests too deeply",
         }
         for raw, says in cases.items():
             with self.subTest(raw=raw[:20]):
@@ -277,7 +277,8 @@ class ConfigTest(unittest.TestCase):
     def test_malformed_files_never_quote_their_content(self):
         bad = [
             '{"default": "public", "servers": {"public": {"url": "https://x.example.org", "token": "%s"}}' % self.public,
-            '{"servers": {"public": {"url": "https://x.example.org", "token": "%s", "token": "%s"}}}'
+            '{"default": "public", "servers": {"public": {"url": "https://x.example.org", "token": "%s", '
+            '"token": "%s"}}}'
             % (self.public, self.admin),
             '{"servers": {}, "%s": 1}' % self.public,
             '{"default": "public", "servers": {"public": {"url": "https://x.example.org", "token": "%s", "%s": 1}}}'
@@ -346,7 +347,9 @@ class InternalErrorTest(unittest.TestCase):
             raise RuntimeError("request failed: Authorization: Bearer " + token)
 
         out, err = io.BytesIO(), io.BytesIO()
-        with mock.patch.object(cli.Client, "request", broken):
+        # As when run as a program, where sys.tracebacklimit is 0: the line must still be found.
+        with mock.patch.object(cli.Client, "request", broken), mock.patch.object(cli.sys, "tracebacklimit", 0,
+                                                                                 create=True):
             code = cli.main(["whoami"], env, out, err)
         shown = (out.getvalue() + err.getvalue()).decode()
         self.assertEqual(code, 1)

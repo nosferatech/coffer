@@ -228,6 +228,18 @@ class DatabaseFullTest(DocsTestCase):
         for name in ("b", "c", "d"):
             self.assertEqual(self.put(f"games/{name}", {}, create=True, token=writer)[0], 201)
 
+    def test_429_comes_before_507(self):
+        # §5: "411 ..., 413, 429, 507", in that order: a token past its writes on a full database gets 429.
+        self.server.app.size.limit = 2 ** 40
+        self.clock.now += 60
+        _, writer = self.make_token(["write:games"])
+        for name in ("b", "c", "d"):
+            self.assertEqual(self.put(f"games/{name}", {}, create=True, token=writer)[0], 201)
+        self.server.app.size.limit = 1024 * 1024
+        self.clock.now += 60
+        self.assertEqual(self.put("games/e", {}, create=True, token=writer)[0], 429)
+        self.assertEqual(self.put("games/e", {}, create=True)[0], 507)
+
     def test_the_size_is_measured_at_most_once_a_minute(self):
         measured = []
         size = [2 ** 30]

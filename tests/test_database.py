@@ -635,6 +635,18 @@ class CreationInFlightTest(EmptyDatabase):
         conn.rollback()
         migrate.grant(self.owner_dsn, SERVICE)                    # once it has ended without the object
 
+    def test_a_creation_in_another_database_does_not_stop_the_scripts(self):
+        login = self.role()
+        other = "o_" + uuid.uuid4().hex[:12]
+        self.cluster.sql("postgres", f"create database {other} owner {OWNER}")
+        self.addCleanup(self.cluster.sql, "postgres", f"drop database {other} with (force)")
+        self.cluster.sql(other, f"grant create on schema public to {login}", OWNER)
+        conn = psycopg.connect(self.cluster.dsn(other, login))
+        self.addCleanup(conn.close)
+        conn.execute("create function public.f() returns integer language sql as 'select 1'")
+        self.assertEqual(migrate.migrate(self.owner_dsn), ["0001_tables.sql", "0002_login_check.sql"])
+        conn.rollback()
+
     def test_the_service_at_work_and_a_dump_do_not_stop_the_scripts(self):
         # Sessions that only use Coffer's tables hold no lock on the schema: the service in the middle of a write
         # (row locks, an insert not yet committed) and a dump's ACCESS SHARE on every table.

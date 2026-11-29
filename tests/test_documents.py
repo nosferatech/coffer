@@ -170,6 +170,17 @@ class VersionCheckTest(DocsTestCase):
         self.assertEqual((status, answer["version"]), (201, 3))
         self.assertEqual(self.get("games/sheets/alice")[2]["body"], {"n": 3})
 
+    def test_two_if_match_headers_are_400(self):
+        import socket
+        etag = self.created("games/sheets/alice", {})
+        data = (f"PUT /v1/docs/games/sheets/alice HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {self.admin}"
+                f'\r\nIf-Match: "{etag}"\r\nIf-Match: "{etag}"\r\nContent-Length: 2\r\n\r\n{{}}').encode()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=30) as s:
+            s.sendall(data)
+            answer = s.recv(65536)
+        self.assertTrue(answer.startswith(b"HTTP/1.0 400 "), answer[:60])
+        self.assertEqual(self.put("games/sheets/alice", {}, etag=etag)[0], 200)
+
     def test_malformed_conditional_headers_are_400(self):
         etag = self.created("games/sheets/alice", {})
         for headers in ({"If-Match": f'"{etag}", "{etag}"'}, {"If-Match": "nonsense"}, {"If-Match": f'"{etag}'},
@@ -255,6 +266,12 @@ class ListingTest(DocsTestCase):
         self.create("games/sheets-old")
         self.etags = {name: self.created(f"games/sheets/{name}", {"name": name}) for name in ("carol", "alice", "bob")}
         self.created("games/sheets-old/zed", {})
+        for neighbour in ("a", "games/zz"):          # collections before and after games/sheets/ in byte order
+            self.create(neighbour)
+            self.created(neighbour + "/doc", {})
+        # A row no collection owns (written in SQL): one segment too deep for a document of games/sheets.
+        self.as_owner("insert into versions (path, version, write_id, body, kind, writer) values "
+                      "('games/sheets/alice/deeper', 1, '00000000', '{}', 'put', 'sql')")
         self.tomb = self.delete("games/sheets/bob", self.etags["bob"])[2]
 
     def listing(self, query=""):

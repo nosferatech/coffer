@@ -8,10 +8,11 @@ import os
 import shutil
 import stat
 import tempfile
+import time
 import unittest
 from unittest import mock
 
-from cli_support import FakeServer, fake_token, json_answer, load_tool
+from cli_support import FakeServer, SilentServer, fake_token, json_answer, load_tool
 
 cli = load_tool()
 
@@ -394,7 +395,7 @@ class ConflictReasonsTest(unittest.TestCase):
         conflicts = [{"path": p, "current": {"version": cli.Number("3")}} for p in ("g/s/a", "g/s/b", "g/s/c", "g/s/d")]
         report = {"documents": {"conflicts": conflicts}}
         etags = {"g/s/a": None, "g/s/b": "9-0123abcd", "g/s/c": "2-0123abcd", "g/s/d": "1-0123abcd"}
-        client = mock.Mock()
+        client = mock.Mock(timeout=30.0)
 
         def request(method, path, query=None, **kw):
             if path == "docs/g/s/c":
@@ -407,6 +408,49 @@ class ConflictReasonsTest(unittest.TestCase):
         self.assertEqual(reasons["g/s/c"], "edited in the file from version 2, and changed in the store since")
         self.assertEqual(reasons["g/s/d"], "the file's version mark 1-0123abcd is not from this store")
         self.assertEqual(client.request.call_count, 2)        # only the marks that could be this store's are looked up
+
+
+class ConflictLookupLimitsTest(unittest.TestCase):
+    """§9: the lookups behind the conflict reasons are at most CONFLICT_LOOKUPS, share one short budget after the
+    server's answer, and stop at the first that fails; a conflict not looked up says only what is sure."""
+
+    def conflicts(self, n):
+        report = {"documents": {"conflicts": [{"path": f"g/s/d{i}", "current": {"version": cli.Number("5")}}
+                                              for i in range(n)]}}
+        return report, {f"g/s/d{i}": "2-0123abcd" for i in range(n)}
+
+    def test_at_most_twenty_lookups(self):
+        report, etags = self.conflicts(25)
+        client = mock.Mock(timeout=30.0)
+        client.request.side_effect = lambda method, path, query=None, **kw: cli.Answer(
+            200, {}, {"path": path[5:], "version": cli.Number("2"), "etag": "2-0123abcd"})
+        reasons = cli.conflict_reasons(report, etags, client)
+        self.assertEqual(client.request.call_count, 20)
+        self.assertEqual(sum("edited in the file from version 2" in r for r in reasons.values()), 20)
+        self.assertEqual(sum("or the mark is not from it" in r for r in reasons.values()), 5)
+        self.assertEqual(client.timeout, 30.0)
+
+    def test_a_lookup_that_fails_at_once_stops_the_others(self):
+        report, etags = self.conflicts(5)
+        client = mock.Mock(timeout=30.0)
+        client.request.side_effect = cli.Fail("bad_answer", "the server answered 500")
+        reasons = cli.conflict_reasons(report, etags, client)
+        self.assertEqual(client.request.call_count, 1)
+        self.assertTrue(all("or the mark is not from it" in r for r in reasons.values()))
+
+    def test_one_budget_and_the_first_failure_stops_them(self):
+        server = SilentServer(self)
+        profile = cli.Profile("test", f"http://127.0.0.1:{server.port}", fake_token("i"))
+        client = cli.Client(profile, cli.Output(io.BytesIO(), io.BytesIO()))
+        report, etags = self.conflicts(25)
+        started = time.monotonic()
+        with mock.patch.object(cli, "LOOKUP_BUDGET", 1.0):
+            reasons = cli.conflict_reasons(report, etags, client)
+        elapsed = time.monotonic() - started
+        self.assertLess(elapsed, 5)                                  # one budget, not 20 timeouts of 30 s
+        self.assertEqual(len(server.conns), 1)                       # the first failure stops the lookups
+        self.assertTrue(all("or the mark is not from it" in r for r in reasons.values()))
+        self.assertEqual(client.timeout, 30.0)
 
 
 class BusyTest(unittest.TestCase):

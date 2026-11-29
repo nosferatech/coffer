@@ -1,8 +1,10 @@
 """Document values (design.md §2) and the in-memory limits (§5), without a database or a server."""
 import json
 import os
+import random
 import sys
 import unittest
+from decimal import Decimal
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -10,6 +12,7 @@ from coffer_service import values  # noqa: E402
 from coffer_service.limits import RateLimiter, SizeGuard  # noqa: E402
 
 KiB = 1024
+U = "\\" + "u"            # the start of a JSON \\u escape, built so that no tool turns it into the character
 
 
 def doc(text: str, limit: int = 256 * KiB) -> str:
@@ -98,25 +101,47 @@ class DocumentTest(unittest.TestCase):
                 values.written_length(text)
 
     def test_a_numbers_written_length_is_computed_from_its_literal(self):
-        cases = {"0": 1, "-0": 2, "0e5": 1, "0.0e-3": 6, "7": 1, "1e3": 4, "1.5e3": 4, "1.50e-3": 7, "-12.5": 5,
+        cases = {"0": 1, "-0": 1, "-0.0": 3, "0e5": 1, "0.0e-3": 6, "7": 1, "1e3": 4, "1.5e3": 4, "1.50e-3": 7, "-12.5": 5,
                  "1e131071": 131072, "1e-16383": 16385, "123456789012345678901234567890": 30,
                  "1.7976931348623157e308": 309}
         for literal, length in cases.items():
             with self.subTest(literal=literal):
                 self.assertEqual(values.written_length(literal), length)
 
-    def test_each_number_counts_at_its_written_out_length(self):
-        # The 8-byte 1e131071 comes back from Postgres as 131,072 digits: over the 256 KiB limit when twice.
+    def test_a_document_counts_at_its_stored_length(self):
+        # §2: the limit holds for the bytes sent and for the stored form, the text Postgres returns for the value:
+        # its separators ", " and ": ", strings re-escaped as jsonb writes them, numbers written out in full.
+        cases = {
+            '{}': 2, '{"a":[]}': 9, '{"a":{}}': 9, '{"a":1}': 8, '{"a":1,"b":2}': 16, '{"a":[1,2,3]}': 16,
+            '{ "a" :\n\t[ 1 , 2 ] }': 13, '{"a":true,"b":false,"c":null}': 34,
+            '{"a":"%s00e9"}' % U: 11, '{"a":"é"}': 11, r'{"a":"\/"}': 10, r'{"a":"\n\t\r\b\f"}': 19,
+            r'{"a":"\u0001"}': 15, r'{"a":"\u007f"}': 10, r'{"a":"\"\\"}': 13, r'{"\n":1}': 9,
+            '{"a":"%sd83d%sde00"}' % (U, U): 13, '{"a":"%s2028"}' % U: 12, '{"a":"%s"}' % chr(0x1F600): 13,
+            '{"a":-0}': 8, '{"a":-0.0}': 10, '{"a":1e3}': 11, '{"a":1.50e-3}': 14, '{"a":-12.5}': 12,
+        }
+        for text, length in cases.items():
+            with self.subTest(text=text):
+                self.assertEqual(values.parse(text.encode()).stored, length)
+
+    def test_the_stored_form_and_the_bytes_sent_must_both_fit(self):
+        # A compact array of zeros stores ", " for each ",": 262,141 bytes sent come back as 393,208.
+        n = (256 * KiB - 10) // 2
+        text = '{"a":[' + ",".join(["0"] * n) + "]}"
+        self.assertEqual((len(text), values.parse(text.encode()).stored), (2 * n + 7, 3 * n + 7))
+        with self.assertRaises(values.TooLarge):
+            doc(text)
+        stored = '{"a": [' + ", ".join(["0"] * 1000) + "]}"
+        self.assertEqual(doc(stored, len(stored)), stored)              # the stored form, sent back, fits exactly
+        with self.assertRaises(values.TooLarge):
+            doc(stored, len(stored) - 1)
+        spaced = '{"a":   1}'                                           # 10 bytes sent, 8 stored
+        with self.assertRaises(values.TooLarge):
+            doc(spaced, 9)
+        # The 8-byte 1e131071 is stored as 131,072 digits: one fits in 256 KiB, two do not.
+        doc('{"a": 1e131071}')
         with self.assertRaises(values.TooLarge):
             doc('{"a": 1e131071, "b": 1e131071}')
-        doc('{"a": 1e131071}')
         doc('{"n": 1.7976931348623157e308, "m": -12345678901234567890.123456789}')   # large and fine
-        # The count is the bytes sent plus what the numbers add: exactly at the limit passes, one more does not.
-        text = '{"n": 1e30}'
-        limit = len(text) + 31 - 4              # 1e30 is 31 characters written out
-        self.assertEqual(doc(text, limit), text)
-        with self.assertRaises(values.TooLarge):
-            doc(text, limit - 1)
 
     def test_the_body_is_never_in_a_message(self):
         for text in ('{"secret": NaN}', '["secret"]', '{"secret": "\\u0000"}', '{"secret": 1, "secret": 2}'):
@@ -125,12 +150,36 @@ class DocumentTest(unittest.TestCase):
                     doc(text)
                 self.assertNotIn("secret", str(caught.exception))
 
-    def test_json_object_takes_the_same_rules(self):
+    def test_json_object_takes_the_same_rules_and_keeps_numbers_exact(self):
         self.assertEqual(values.json_object(b'{"path": "games"}'), {"path": "games"})
-        for raw in (b'{"path": "a", "path": "b"}', b"[]", b"{", b'{"a": NaN}'):
+        for raw in (b'{"path": "a", "path": "b"}', b"[]", b"{", b'{"a": NaN}', b'{"a": "\\u0000"}'):
             with self.subTest(raw=raw):
                 with self.assertRaises(values.Refused):
                     values.json_object(raw)
+        value = values.json_object(b'{"a": 1.00000000000000000001, "b": ' + b"7" * 5000 + b"}")
+        self.assertEqual(value["a"], Decimal("1.00000000000000000001"))
+        self.assertEqual(value["b"], Decimal("7" * 5000))              # past Python 3.11's 4300-digit int limit
+
+    def test_hostile_input_raises_only_the_parsers_own_refusals(self):
+        # The parser carries the bodies of later calls too (mint, restore): nothing but Refused (and TooLarge for a
+        # document) may come out of it, on every Python the service supports.
+        rnd = random.Random(7)
+        pieces = [b"{", b"}", b"[", b"]", b'"', b"\\", b"\\u", b"d800", b"0000", b":", b",", b"1e", b"9" * 5000,
+                  b"-", b".", b"e999999999999999999999", b"NaN", b"Infinity", b"true", b"nul", b"\xff", b"\xed\xa0\x80",
+                  b"\xef\xbb\xbf", b" ", b"\x00", b"\n", b'"k"', b"0" * 200, b"[" * 150]
+        inputs = [b"", b"\x00", b"{" * 100000, b'{"a":' + b"9" * 20000 + b"}", b'{"a":1e999999999999999999999}',
+                  b'{"a":-1e-999999999999999999999}', b'{"a":0e-99999999999999999999999}', "{\"\udc00\":1}".encode("utf-8", "surrogatepass")]
+        for _ in range(3000):
+            inputs.append(b"".join(rnd.choice(pieces) for _ in range(rnd.randint(1, 12))))
+        for raw in inputs:
+            try:
+                values.document(raw, 256 * KiB)
+            except (values.Refused, values.TooLarge):
+                pass
+            try:
+                values.json_object(raw)
+            except values.Refused:
+                pass
 
 
 class RateLimiterTest(unittest.TestCase):

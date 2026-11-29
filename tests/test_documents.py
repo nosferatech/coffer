@@ -2,10 +2,14 @@
 and the collection calls. Each test runs the real service against its own database, as the service's login."""
 import http.client
 import json
+import random
 import re
 import unittest
 
-from harness import DocsTestCase
+import psycopg
+
+from harness import DbTestCase, DocsTestCase
+from coffer_service import values
 
 ETAG = re.compile(r"^[1-9][0-9]*-[0-9a-f]{8}$")
 WHEN = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$")
@@ -94,6 +98,89 @@ class PutAndGetTest(DocsTestCase):
         self.put("games/sheets/alice", {}, create=True, token=writer)
         self.assertEqual(self.get("games/sheets/alice")[2]["writer"], "Alice's sheet")
         self.assertEqual(self.as_owner("select token_id, writer from versions"), [(token_id, "Alice's sheet")])
+
+
+class StoredFormTest(DocsTestCase):
+    """§2: a document must fit the limit as sent and as stored, so that the body of any read, sent back byte for byte,
+    is accepted, and no document reads back larger than max_document_bytes."""
+
+    extra_settings = {"max_document_bytes": 2048}
+
+    def raw_body(self, path: str) -> bytes:
+        """The `body` of a read exactly as it came over the wire (it is the answer's last member)."""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        conn.request("GET", "/v1/docs/" + path, headers={"Authorization": "Bearer " + self.admin})
+        raw = conn.getresponse().read()
+        conn.close()
+        head, sep, body = raw.partition(b',"body":')
+        self.assertTrue(sep and body.endswith(b"}"), raw[:80])
+        return body[:-1]
+
+    def test_the_body_of_a_read_sent_back_byte_for_byte_is_accepted(self):
+        self.create("games")
+        # Compact text that stores at exactly the limit: each "," and ":" gains a space in the stored form.
+        # Stored as {"a": [0, 0, ...], "b": "xx..."}: 3n + m + 16 bytes for n zeros and m letters.
+        n = 600
+        text = '{"a":[' + ",".join(["0"] * n) + '],"b":"' + "x" * (2048 - 16 - 3 * n) + '"}'
+        self.assertLess(len(text), 1500)
+        self.assertEqual(self.put("games/a", text, create=True)[0], 201)
+        body = self.raw_body("games/a")
+        self.assertEqual(len(body), 2048)
+        etag = self.get("games/a")[2]["etag"]
+        self.assertEqual(self.put("games/a", body, etag=etag)[0], 200)
+        self.assertEqual(self.raw_body("games/a"), body)
+        status, _, answer = self.put("games/b", text.replace('"b":"', '"b":"x'), create=True)    # one byte more
+        self.assertEqual((status, answer["error"]), (413, "too_large"))
+
+    def test_no_document_reads_back_larger_than_the_limit(self):
+        self.create("games")
+        rnd = random.Random(3)
+        for i in range(40):
+            items = ",".join(rnd.choice(['0', '"\\u00e9"', '"\\n"', '{}', '[]', '1e2', '"a\\"b"', 'true'])
+                             for _ in range(rnd.randint(1, 400)))
+            status, _, _ = self.put(f"games/d{i}", '{"k":[%s]}' % items, create=True)
+            self.assertIn(status, (201, 413))
+            if status == 201:
+                self.assertLessEqual(len(self.raw_body(f"games/d{i}")), 2048)
+
+
+class StoredLengthAgainstPostgresTest(DbTestCase):
+    """The stored length values.parse computes, compared with the length of the text Postgres returns for the same
+    value (`jsonb::text`), on a fuzzed sample: never below it, and in fact equal."""
+
+    def test_the_computed_length_equals_postgres(self):
+        rnd = random.Random(11)
+        strings = ["", "a", "é", "\\u00e9", "\\/", "/", "\\n", "\\t", "\\r", "\\b", "\\f", "\\u0001", "\\u001f",
+                   "\\u007f", '\\"', "\\\\", "\\ud83d\\ude00", "😀", "\\u2028", "\u2029", "ſ", "\\u00E9x"]
+        numbers = ["0", "-0", "-0.0", "0e5", "1", "-1", "12.50", "1e3", "1E+2", "1.5e-3", "-1e-5", "123456789012345678901",
+                   "1.7976931348623157e308", "5e-324", "1e1000", "0.000", "1e131071", "1e-16383", "-12345.678e-2"]
+
+        def value(depth):
+            kind = rnd.random()
+            if depth > 3 or kind < 0.35:
+                return rnd.choice(numbers + ["true", "false", "null"])
+            if kind < 0.6:
+                return '"' + "".join(rnd.choice(strings) for _ in range(rnd.randint(0, 5))) + '"'
+            if kind < 0.8:
+                return "[" + rnd.choice(["", " ", "\n"]).join(
+                    value(depth + 1) + rnd.choice(["", " "]) + "," for _ in range(rnd.randint(0, 4))).rstrip(",") + "]"
+            return obj(depth + 1)
+
+        def obj(depth):
+            keys = list({("k" + rnd.choice(strings) + str(i)) for i in range(rnd.randint(0, 4))})
+            return "{" + ", ".join('"%s" : %s' % (k, value(depth)) for k in keys) + " }"
+        compared = 0
+        with psycopg.connect(self.owner_dsn, autocommit=True) as conn:
+            for _ in range(600):
+                text = obj(0)
+                try:
+                    parsed = values.parse(text.encode("utf-8"))
+                except values.Refused:
+                    continue
+                (pg,) = conn.execute("select octet_length((%s::text)::jsonb::text)", (text,)).fetchone()
+                self.assertEqual(parsed.stored, pg, text[:200])
+                compared += 1
+        self.assertGreater(compared, 500)
 
 
 class VersionCheckTest(DocsTestCase):
@@ -316,8 +403,8 @@ class ListingTest(DocsTestCase):
 
 
 class ExpandCapTest(DocsTestCase):
-    """§5: with expand=1, a listing whose bodies together pass max_restore_bytes is refused with 413 too_large, the
-    rule of a backup that is too large (§6)."""
+    """§5: a listing answer larger than max_restore_bytes, with or without expand=1, is refused with 413 too_large,
+    the rule of a backup that is too large (§6)."""
 
     extra_settings = {"max_restore_bytes": 1024}
 
@@ -331,6 +418,22 @@ class ExpandCapTest(DocsTestCase):
         self.assertEqual(self.call("GET", "/v1/docs/games/sheets", token=self.admin)[0], 200)
         self.assertEqual(self.call("GET", "/v1/health")[0], 200)          # the pool's connection still works
         self.assertEqual(self.get("games/sheets/b")[0], 200)
+
+    def test_a_listing_without_bodies_is_capped_too_and_counted_exactly(self):
+        self.create("games/sheets")
+        n = 0
+        while True:
+            status, _, body = self.call("GET", "/v1/docs/games/sheets", token=self.admin)
+            if status != 200:
+                break
+            size = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
+            self.assertLessEqual(size, 1024)
+            self.created(f"games/sheets/doc-{n:03}", {})
+            n += 1
+        self.assertEqual((status, body["error"]), (413, "too_large"))
+        self.assertGreater(n, 3)
+        # The answer that was refused would have passed the cap; the one before it did not.
+        self.assertGreater(size + 130, 1024)
 
 
 class HistoryTest(DocsTestCase):

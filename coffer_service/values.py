@@ -12,9 +12,16 @@ be a value Postgres can store and whose meaning is not left open:
 - nested at most MAX_DEPTH arrays and objects deep;
 - numbers that Postgres `numeric` can hold: at most 131072 digits before the decimal point and 16383 after it.
 
-The size limit measures the bytes sent, with each number counted at the length it has written out in full, because
-Postgres keeps a number's value and returns it that way: the 8-byte `1e131071` comes back as 131,072 digits. That
-length is computed from the literal's digits and exponent, never by writing the number out.
+The size limit holds twice (§2): for the bytes sent, and for the stored form, the text Postgres returns for the value.
+So the body of any read, sent back byte for byte, is accepted, and no document reads back larger than the limit. The
+stored length is computed while parsing, never by building the text, the way Postgres writes `jsonb`:
+- objects and arrays with ", " between members and ": " after a key, `{}` and `[]` when empty, and no other white
+  space;
+- strings in double quotes, with `"`, `\\` and the controls \\b \\f \\n \\r \\t as two characters, every other
+  control character as six (`\\u0001`), and everything else as its UTF-8 bytes (`/` and non-ASCII unescaped);
+- numbers written out in full: the 8-byte `1e131071` comes back as 131,072 digits, `-0` as `0`. That length is
+  computed from the literal's digits and exponent, never by writing the number out;
+- `true`, `false` and `null` as themselves.
 """
 from __future__ import annotations
 
@@ -40,25 +47,39 @@ class TooLarge(ValueError):
     """The document counts as larger than the limit (413)."""
 
 
-def written_length(literal: str) -> int:
-    """The length of a JSON number as Postgres writes it out in full: every digit before the decimal point, and as
-    many after it as the literal's scale. Raises Refused for a number Postgres numeric cannot hold.
-    Computed from the digits and the exponent; the number is never written out."""
+class Number(Decimal):
+    """A JSON number as parsed: its exact decimal value, and `written`, its length as Postgres writes it out."""
+
+    __slots__ = ("written",)
+
+
+def number(literal: str) -> Number:
+    """The JSON number `literal` with its written-out length: every digit before the decimal point, and as many after
+    it as the literal's scale; no sign for zero, which Postgres keeps as 0. Raises Refused for a number Postgres
+    numeric cannot hold. Computed from the digits and the exponent; the number is never written out."""
     try:
-        sign, digits, exponent = Decimal(literal).as_tuple()
-    except InvalidOperation:          # not reachable for what the JSON parser hands over; kept as a guard
-        raise Refused("the body holds a number that is not valid") from None
+        value = Number(literal)
+    except InvalidOperation:          # an exponent beyond what Decimal holds is beyond numeric too
+        raise Refused("the body holds a number too large or too precise to store") from None
+    sign, digits, exponent = value.as_tuple()
     assert isinstance(exponent, int)
     count = len(digits)
+    zero = digits == (0,)
     if exponent >= 0:
-        integer = 1 if digits == (0,) else count + exponent
+        integer = 1 if zero else count + exponent
         scale = 0
     else:
         scale = -exponent
         integer = max(count - scale, 1)
     if integer > MAX_INTEGER_DIGITS or scale > MAX_FRACTION_DIGITS:
         raise Refused("the body holds a number too large or too precise to store")
-    return sign + integer + (1 + scale if scale else 0)
+    value.written = (0 if zero else sign) + integer + (1 + scale if scale else 0)
+    return value
+
+
+def written_length(literal: str) -> int:
+    """The length of the JSON number `literal` as Postgres writes it out (see `number`)."""
+    return number(literal).written
 
 
 def _check_depth(text: str) -> None:
@@ -73,18 +94,40 @@ def _check_depth(text: str) -> None:
             depth -= 1
 
 
-def _check_string(s: str) -> None:
+# Characters jsonb writes escaped: two characters for these, six (\\u00XX) for every other control character.
+_SHORT_ESCAPES = {'"': 1, "\\": 1, "\b": 1, "\f": 1, "\n": 1, "\r": 1, "\t": 1}
+_ESCAPED = re.compile("[" + re.escape('"\\') + chr(0) + "-" + chr(31) + "]")
+
+
+def stored_string_length(s: str) -> int:
+    """The length of the string `s` as jsonb writes it, quotes included. Raises Refused for `\\u0000` or a lone
+    surrogate, neither of which Postgres can store."""
     if "\x00" in s:
         raise Refused("the body holds the character \\u0000, which cannot be stored")
     try:
-        s.encode("utf-8")
+        length = len(s.encode("utf-8"))
     except UnicodeEncodeError:
         raise Refused("the body holds a lone surrogate escape (such as \\ud800), which cannot be stored") from None
+    for m in _ESCAPED.finditer(s):
+        length += _SHORT_ESCAPES.get(m.group(), 5)
+    return length + 2
 
 
-def document(raw: bytes, max_bytes: int) -> str:
-    """The body as the text to store, when it is a document Coffer keeps (see the module's rules).
-    Raises Refused (400) or TooLarge (413)."""
+_CONSTANTS = {True: 4, False: 5}      # "true", "false"; null is 4 as well
+
+
+class Parsed:
+    """A body that passed the rules: its value (numbers as Number), its text, and the length of its stored form."""
+
+    __slots__ = ("value", "text", "stored")
+
+    def __init__(self, value: Any, text: str, stored: int):
+        self.value, self.text, self.stored = value, text, stored
+
+
+def parse(raw: bytes) -> Parsed:
+    """The body as a JSON object Coffer can keep (see the module's rules), with the length of its stored form.
+    Raises Refused, and nothing else, for anything else."""
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -92,10 +135,6 @@ def document(raw: bytes, max_bytes: int) -> str:
     if text.startswith("\ufeff"):
         raise Refused("the body starts with a byte order mark")
     _check_depth(text)
-    extra = [0]                       # bytes the numbers add when written out in full
-
-    def number(literal: str) -> None:
-        extra[0] += max(0, written_length(literal) - len(literal))
 
     def constant(name: str) -> None:
         raise Refused(f"the body holds {name}, which is not JSON")
@@ -115,23 +154,38 @@ def document(raw: bytes, max_bytes: int) -> str:
         raise Refused("the body is not valid JSON") from None
     if not isinstance(value, dict):
         raise Refused("a document is a JSON object")
+    stored = 0
     stack: List[Any] = [value]
     while stack:
         item = stack.pop()
         if isinstance(item, dict):
+            stored += 2 + 2 * max(len(item) - 1, 0)                 # {} and ", " between members
             for key, v in item.items():
-                _check_string(key)
+                stored += stored_string_length(key) + 2             # the key and ": "
                 stack.append(v)
         elif isinstance(item, list):
+            stored += 2 + 2 * max(len(item) - 1, 0)                 # [] and ", " between elements
             stack.extend(item)
         elif isinstance(item, str):
-            _check_string(item)
-    if len(raw) + extra[0] > max_bytes:
-        raise TooLarge(f"a document is at most {max_bytes} bytes, counting each number written out in full")
-    return text
+            stored += stored_string_length(item)
+        elif isinstance(item, Number):
+            stored += item.written
+        else:
+            stored += _CONSTANTS.get(item, 4)                       # true, false, null
+    return Parsed(value, text, stored)
+
+
+def document(raw: bytes, max_bytes: int) -> str:
+    """The body as the text to store, when it is a document Coffer keeps and fits `max_bytes` both as sent and as
+    stored (see the module's rules). Raises Refused (400) or TooLarge (413)."""
+    parsed = parse(raw)
+    if len(raw) > max_bytes or parsed.stored > max_bytes:
+        raise TooLarge(f"a document is at most {max_bytes} bytes, both as sent and as stored (with the store's "
+                       "spacing, and each number written out in full)")
+    return parsed.text
 
 
 def json_object(raw: bytes) -> dict:
-    """A small JSON object body (the body of a call other than a put), or Refused. The same rules as a document
-    except the size, which the caller has checked from Content-Length."""
-    return json.loads(document(raw, len(raw) * 2 + 2 ** 20))
+    """A JSON object body of a call other than a put, by the same rules as a document except the size, which the
+    caller has checked from Content-Length; numbers keep their exact value (as Number). Raises Refused only."""
+    return parse(raw).value

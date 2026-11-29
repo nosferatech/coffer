@@ -31,13 +31,14 @@ class SettingsTest(unittest.TestCase):
         self.assertEqual(s.max_restore_bytes, 16 * 1024 * 1024)
         self.assertEqual(s.writes_per_minute, 30)
         self.assertEqual(s.max_database_bytes, 1024 ** 3)
+        self.assertEqual(s.max_restore_documents, 10000)               # §6: "at most 10,000 documents"
 
     def test_every_known_setting_is_accepted(self):
         s = parse(with_(serves_admin=True, max_document_bytes=1024, max_restore_bytes=2048, writes_per_minute=5,
-                        max_database_bytes=2 * 1024 ** 2, pool_size=3, max_connections=4))
+                        max_database_bytes=2 * 1024 ** 2, pool_size=3, max_connections=4, max_restore_documents=7))
         self.assertEqual((s.serves_admin, s.max_document_bytes, s.max_restore_bytes, s.writes_per_minute,
-                          s.max_database_bytes, s.pool_size, s.max_connections),
-                         (True, 1024, 2048, 5, 2 * 1024 ** 2, 3, 4))
+                          s.max_database_bytes, s.pool_size, s.max_connections, s.max_restore_documents),
+                         (True, 1024, 2048, 5, 2 * 1024 ** 2, 3, 4, 7))
 
     def test_an_unknown_key_is_refused(self):
         # §8: "The settings are JSON, and an unknown key is refused".

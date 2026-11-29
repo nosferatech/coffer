@@ -128,8 +128,12 @@ class RestoreTableTest(RestoreTestCase):
         # Edited from an older version; an etag whose number exists with another random part; an etag whose number
         # does not exist; no etag; a deleted document. Other documents in the file were fine, and a collection would
         # have been created: nothing is written.
-        for name in ("b", "c", "d", "e"):
+        for name in ("b", "c", "d", "e", "f"):
             self.created("games/" + name, {"n": 1})
+        f_etag = self.get("games/f")[2]["etag"]
+        self.put("games/f", {"n": 2}, etag=f_etag)
+        # The content of version 1, with version 1's number and another random part: it names no version.
+        f_other = "1-" + ("0" * 8 if f_etag[2:] != "0" * 8 else "1" * 8)
         e_etag = self.get("games/e")[2]["etag"]
         tomb = self.delete("games/e", e_etag)[2]
         b_now = self.put("games/b", {"n": 2}, etag=self.get("games/b")[2]["etag"])[2]["etag"]
@@ -141,6 +145,7 @@ class RestoreTableTest(RestoreTestCase):
                  doc("games/c", {"n": 9}, etag="5-0badc0de"),
                  doc("games/d", {"n": 9}),
                  doc("games/e", {"n": 9}, etag=e_etag),
+                 doc("games/f", {"n": 1}, etag=f_other),
                  doc("games/fine", {"n": 1})),
             coll("fresh", doc("fresh/x", {}))))
         self.assertEqual(status, 409, answer)
@@ -148,7 +153,7 @@ class RestoreTableTest(RestoreTestCase):
         report = answer["report"]
         self.assertTrue(report["stopped"])
         self.assertEqual([c["path"] for c in report["documents"]["conflicts"]],
-                         ["games/a", "games/b", "games/c", "games/d", "games/e"])
+                         ["games/a", "games/b", "games/c", "games/d", "games/e", "games/f"])
         currents = {c["path"]: c["current"] for c in report["documents"]["conflicts"]}
         self.assertEqual(currents["games/a"]["etag"], self.v2)
         self.assertNotIn("body", currents["games/a"])
@@ -362,6 +367,7 @@ class RestoreFileTest(RestoreTestCase):
             "writer_id a number": file_of(coll("games", doc("games/a", {}, writer_id=7))),
             "an object where a value belongs": file_of(coll("games", doc("games/a", {}, writer={"x": 1}))),
             "a deleted document": file_of(coll("games", {"path": "games/a", "deleted": True})),
+            "a document marked deleted with a body": file_of(coll("games", doc("games/a", {}, deleted=True))),
             "an unterminated string": b'{"format": "coffer-backup/1", "collections": [{"path": "games", "documents": '
                                       b'[{"path": "games/a", "body": {"x": "' + b'\\"' * 1000,
             "the file ends in a body": b'{"format": "coffer-backup/1", "collections": [{"path": "games", "documents": '
@@ -479,6 +485,24 @@ class RestoreDocumentCountTest(RestoreTestCase):
         self.assertIn("at most 3 documents", answer["message"])
         self.assertNotIn("problems", answer)
         self.assertEqual(self.state(), before)
+
+
+class RestoreScanTimeTest(RestoreTestCase):
+    """The scan that finds a body's end in a restore file is linear, at the default document limit (256 KiB): a
+    string that never ends stops it at once. Scanning on past it would retry the string pattern at every later
+    quote, which costs about 35 s for 128 KiB; the bound here, 3 s, is ten times from both costs."""
+
+    def test_an_unterminated_string_in_a_body_is_refused_in_time(self):
+        import time
+        self.create("games")
+        for body in (b'{"x": "' + b'\\"' * (64 * 1024), b'{"x": ["' + b'\\"' * (64 * 1024)):
+            with self.subTest(start=body[:8]):
+                text = (b'{"format": "coffer-backup/1", "collections": [{"path": "games", "documents": '
+                        b'[{"path": "games/a", "body": ' + body)
+                started = time.monotonic()
+                status, answer = self.restore(text)
+                self.assertEqual((status, answer["error"]), (400, "bad_request"))
+                self.assertLess(time.monotonic() - started, 3)
 
 
 class RestoreScopeTest(RestoreTestCase):

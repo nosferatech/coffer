@@ -691,6 +691,33 @@ class RestoreRaceTest(RaceTestCase):
         self.no_transaction_left_open()
 
 
+class RestoreInsertOrderTest(RaceTestCase):
+    """§6: a restore inserts its versions in path order, whatever the order of the file, so two restores of the same
+    documents never wait on each other's rows in opposite orders (which would deadlock). Read from the database's
+    statement log, since whether two racing restores interleave row by row is up to the scheduler."""
+
+    def before_start(self):
+        self.cluster.sql("postgres", f"alter database {self.dbname} set log_statement = 'all'")
+
+    def test_the_versions_go_in_in_path_order(self):
+        import os
+        self.create("games")
+        path = os.path.join(self.cluster.dir, "log")
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            start = f.tell()
+        names = ["games/e", "games/a", "games/d", "games/b", "games/c"]
+        status, _, body = self.call("POST", "/v1/restore", token=self.admin, body=restore_file(
+            *[(n, {"n": n}) for n in names]))
+        self.assertEqual(status, 200, body)
+        with open(path, "rb") as f:
+            f.seek(start)
+            lines = f.read().decode("utf-8", "replace").splitlines()
+        inserted = [m.group(1) for line in lines
+                    for m in [re.search(r"DETAIL:  Parameters: \$1 = '(games/[a-e])'", line)] if m]
+        self.assertEqual(inserted, sorted(names))
+
+
 class TokenLockTimeoutTest(RaceTestCase):
     """A mint waiting on a row held by another session is bound by the statement limit every call of the service has
     (server.STATEMENT_TIMEOUT, set short here): it answers 503 and gives its connection back, outside a

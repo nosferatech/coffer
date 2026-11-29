@@ -31,7 +31,7 @@ def runs(fn, *args):
 
 UNSAFE = ["\x1b[2J", "\x07", "\r", "\n", "\x7f", "\x9b31m", "\u202e", "\u200b", "\u2028", "\u2029", "\ufeff",
           "\ue000", "\U000e0041", "\u3164", "\u115f", "\ufe0f", "\u034f", "\u2800", "\u00a0", "\u3000",
-          "\U0001bca0"]
+          "\U0001bca0", "\ufff9"]
 
 
 class EscapeTest(unittest.TestCase):
@@ -162,6 +162,33 @@ class ArgumentTest(unittest.TestCase):
         self.assertEqual(cli.expiry("90d", now), ("2027-02-26T23:30:05Z", True))
         self.assertEqual(cli.expiry("12h", now), ("2026-11-29T11:30:05Z", True))
         self.assertEqual(cli.expiry("45m", now), ("2026-11-29T00:15:05Z", True))
+
+
+class FileCapTest(unittest.TestCase):
+    """§9: a file given to put is read only up to just past the largest document the service takes."""
+
+    def test_reading_stops_at_the_cap(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        pipe = os.path.join(folder, "endless")
+        os.mkfifo(pipe)
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def writer():                          # 20 bytes, then the pipe stays open, as an endless file would
+            with open(pipe, "wb") as f:
+                f.write(b"{" + b" " * 19)
+                f.flush()
+                release.wait(30)
+        threading.Thread(target=writer, daemon=True).start()
+        result = []
+        with mock.patch.object(cli, "MAX_FILE", 10):
+            reader = threading.Thread(target=lambda: result.append(runs(cli.read_input, pipe)), daemon=True)
+            reader.start()
+            reader.join(10)
+        self.assertEqual(len(result), 1, "reading the file did not stop at the cap")
+        self.assertEqual(result[0][0], "usage")
+        self.assertIn("larger than any document", result[0][1])
 
 
 class AddressTest(unittest.TestCase):
@@ -343,11 +370,14 @@ class ConfigTest(unittest.TestCase):
 
     def test_a_config_that_is_a_named_pipe_does_not_hang(self):
         os.mkfifo(self.path, 0o600)
-        started = time.monotonic()
-        code, message = runs(self.load)       # a blocking open would never return: nothing writes to the pipe
-        self.assertEqual(code, "config")
-        self.assertIn("not a regular file", message)
-        self.assertLess(time.monotonic() - started, 10)
+        result = []
+        # A blocking open would never return, since nothing writes to the pipe: run it where it cannot hang the test.
+        worker = threading.Thread(target=lambda: result.append(runs(self.load)), daemon=True)
+        worker.start()
+        worker.join(10)
+        self.assertEqual(len(result), 1, "opening a named pipe as the config file did not return")
+        self.assertEqual(result[0][0], "config")
+        self.assertIn("not a regular file", result[0][1])
 
     def test_ca_file_must_be_absolute(self):
         for given, ok in (("ca.pem", False), ("./ca.pem", False), ("certs/ca.pem", False),
@@ -574,9 +604,17 @@ class DeadlineTest(unittest.TestCase):
 
     def run_tool(self, url):
         out, err = io.BytesIO(), io.BytesIO()
+        result = []
         started = time.monotonic()
-        code = cli.main(["whoami", "--timeout", "1"], {"COFFER_URL": url, "COFFER_TOKEN": fake_token("d")}, out, err)
+        # In a thread of its own, so that a tool that does not keep its deadline fails the test instead of hanging it.
+        runner = threading.Thread(target=lambda: result.append(cli.main(
+            ["whoami", "--timeout", "1"], {"COFFER_URL": url, "COFFER_TOKEN": fake_token("d")}, out, err)),
+            daemon=True)
+        runner.start()
+        runner.join(self.BOUND)
         elapsed = time.monotonic() - started
+        self.assertEqual(len(result), 1, "the tool did not return within the bound")
+        code = result[0]
         self.assertEqual(code, 4, err.getvalue())
         self.assertIn(b"within 1 s", err.getvalue())
         self.assertLess(elapsed, self.BOUND)
@@ -647,8 +685,9 @@ class HostilePagingTest(unittest.TestCase):
         return lambda req: json_answer(200, next(it, pages[-1]))
 
     def test_a_next_that_repeats(self):
-        code, out, err, server = in_process(["tokens", "ls"], lambda req: json_answer(
-            200, {"tokens": [token(1), token(2)], "next": "%016x" % 2}), self)
+        with mock.patch.object(cli, "MAX_ENTRIES", 40):          # so that a tool without the check still ends
+            code, out, err, server = in_process(["tokens", "ls"], lambda req: json_answer(
+                200, {"tokens": [token(1), token(2)], "next": "%016x" % 2}), self)
         self.assertEqual(code, 5, err)
         self.assertIn("does not move on", err)
         self.assertEqual(len(server.requests), 2)
@@ -662,16 +701,21 @@ class HostilePagingTest(unittest.TestCase):
         self.assertEqual(len(server.requests), 1)
 
     def test_a_next_that_is_not_the_last_entry(self):
-        code, out, err, _ = in_process(["tokens", "ls"], self.page([
-            {"tokens": [token(1), token(2)], "next": "%016x" % 9}]), self)
+        bogus = iter(range(100, 10 ** 6))
+        with mock.patch.object(cli, "MAX_ENTRIES", 40):
+            code, out, err, server = in_process(["tokens", "ls"], lambda req: json_answer(
+                200, {"tokens": [token(1), token(2)], "next": "%016x" % next(bogus)}), self)
         self.assertEqual(code, 5, err)
+        self.assertIn("does not move on", err)
+        self.assertEqual(len(server.requests), 1)
 
     def test_the_ceiling_without_limit(self):
         counter = iter(range(10 ** 6))
 
         def endless(req):
             a, b = next(counter), next(counter)
-            return json_answer(200, {"tokens": [token(a), token(b)], "next": "%016x" % b})
+            more = b < 100                     # a tool without the ceiling stops here, and the test then fails
+            return json_answer(200, {"tokens": [token(a), token(b)], "next": "%016x" % b if more else None})
         with mock.patch.object(cli, "MAX_ENTRIES", 7):
             code, out, err, server = in_process(["tokens", "ls"], endless, self)
         self.assertEqual(code, 5, err)
@@ -713,6 +757,8 @@ class MalformedAnswerTest(unittest.TestCase):
         (200, '{"versions": [{"version": "x", "etag": 5}], "next": null}'),
         (200, '{"versions": [{"version": 1e400, "etag": "1-aaaaaaaa"}], "next": null}'),
         (200, '{"versions": [{"version": 1, "etag": "1-aaaaaaaa"}], "next": "zz"}'),
+        (200, '{"versions": [{"version": 1, "etag": 7}], "next": null}'),
+        (200, '{"versions": [{"version": 1, "etag": "1-aaaaaaaa\\r\\nX-Injected: 1"}], "next": null}'),
         (200, '{"tokens": [{"id": 5}], "next": 7}'), (200, '{"tokens": {"a": 1}, "next": null}'),
         (200, '{"documents": "x"}'), (200, '{"documents": [{"path": {"a": [1]}, "version": [], "deleted": "yes"}]}'),
         (200, '{"collections": 7}'), (200, '{"collections": [{"path": 5, "created_at": null, "dropped_at": {"x": 1}}]}'),

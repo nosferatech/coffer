@@ -202,6 +202,8 @@ What a client must handle:
   token's writes a minute (every write request counts, refused ones too), and 507 `database_full` when the database
   has passed its size limit.
 - **History is paged**, newest first: follow `next` with `?before=<next>`.
+- **Who wrote a version**: `writer` is the writing token's label, chosen by whoever minted it and not verified;
+  `writer_id` is the token's id (`null` for a version no token wrote, such as one a restore loads).
 
 ## Using it: tokens
 
@@ -225,12 +227,18 @@ What a client must handle:
 
 - **A token is never stronger than its minter.** A `mint:<path>` token mints only `read:` or `write:` scopes at or below
   `<path>` that it holds itself; only an admin mints `admin` or `mint:`. Asking for anything else is 403 `forbidden`
-  for the whole request. A label has 1 to 200 characters; a token holds 1 to 32 distinct scopes.
-- **Read `expires` from the answer; do not assume the one you asked for.** A token minted by a `mint` token expires no
-  later than its minter, and when you ask for no expiry it gets the minter's. An expiry is an RFC 3339 time with its
-  zone (`2027-06-30T00:00:00Z`); one in the past is 400.
+  for the whole request. A label has 1 to 200 characters, without control or invisible format characters (such as
+  bidirectional overrides or zero-width spaces); a token holds 1 to 32 distinct scopes.
+- **A label is not proof of who wrote.** Whoever mints a token chooses its label, so a `mint` token can label a child
+  "Operator". Every version also carries `writer_id`, the writing token's id, which is what identifies it; look it up
+  in the token list.
+- **Read `expires` from the answer; do not assume the one you asked for.** A minted token expires no later than its
+  minter, an admin minter included, and when you ask for no expiry it gets the minter's: an admin token that expires
+  in a day mints only tokens that expire within that day. An admin token without expiry mints tokens without expiry.
+  An expiry is an RFC 3339 time with its zone (`2027-06-30T00:00:00Z`); one in the past, or a leap second, is 400.
 - **A minted token lives only as long as its minter.** Revoking a `mint` token, or its expiry, ends every token it
-  minted at once; replacing it means minting them again. A token an admin minted does not depend on that admin token.
+  minted at once; replacing it means minting them again. A token an admin minted does not depend on that admin token's
+  revocation (only its expiry was capped by the admin's when it was minted).
 - **Listing and revoking.** A `mint` token sees and revokes only the tokens it minted, an admin all of them. Each entry
   has the id, label, scopes, minter, `created_at`, the effective `expires`, `revoked_at` and `active` (whether the
   token works now). Revoking a token you may not see, and an id that does not exist, both answer 404; revoking twice

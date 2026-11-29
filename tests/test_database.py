@@ -885,6 +885,36 @@ class OwnObjectsTest(EmptyDatabase):
             migrate.migrate(self.owner_dsn)
         self.cluster.sql(self.dbname, f"alter table public.schema_migrations owner to {OWNER}")
         self.assertEqual(migrate.migrate(self.owner_dsn), [])
+        # A view, even one the owner made, is not the table.
+        self.as_owner("alter table public.schema_migrations rename to kept; "
+                      "create view public.schema_migrations as select * from public.kept")
+        with self.assertRaisesRegex(SqlError, "public.schema_migrations is not an ordinary table"):
+            migrate.migrate(self.owner_dsn)
+        self.as_owner("drop view public.schema_migrations; alter table public.kept rename to schema_migrations")
+        self.assertEqual(migrate.migrate(self.owner_dsn), [])
+
+    def test_each_migrations_transaction_verifies_the_table_again(self):
+        # Between the run's first read and a migration, the table gains a trigger: the migration's own transaction
+        # sees it and refuses, recording nothing.
+        d = self.copy_migrations()
+        migrate.migrate(self.owner_dsn, d)
+        with open(os.path.join(d, "0903_more.sql"), "w") as f:
+            f.write("create table public.more (x integer);\n")
+        real = migrate.applied
+
+        def applied_then_changed(conninfo):
+            done = real(conninfo)
+            self.as_owner("create function public.t() returns trigger language plpgsql as $f$ begin return new; "
+                          "end $f$; create trigger t before insert on public.schema_migrations for each row "
+                          "execute function public.t()")
+            return done
+        migrate.applied = applied_then_changed
+        try:
+            with self.assertRaisesRegex(SqlError, "public.schema_migrations is not an ordinary table"):
+                migrate.migrate(self.owner_dsn, d)
+        finally:
+            migrate.applied = real
+        self.assertEqual(self.as_owner("select to_regclass('public.more')"), [(None,)])
 
     def test_the_grants_call_the_login_check_only_when_the_owner_made_it(self):
         # A function a superuser made passes the check of public (an extension's objects must), but the grants

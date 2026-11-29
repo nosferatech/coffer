@@ -108,6 +108,23 @@ class JudgeTest(unittest.TestCase):
         reader = row("r", ("read:games",), minted_by="a", revoked_at=PAST)
         self.assertRefused(judge([row("t", minted_by="r"), reader, ADMIN], NOW), tokens.MINTER_REVOKED)
 
+    def test_a_refused_token_still_carries_its_effective_expiry(self):
+        # A listing shows the effective expiry of every token, refused ones too, from this one judgement (§5).
+        minter = row("m", ("mint:games",), minted_by="a", expires_at=FUTURE, revoked_at=PAST)
+        self.assertEqual(judge([row("t", minted_by="m", expires_at=LATER), minter, ADMIN], NOW),
+                         Refused(tokens.MINTER_REVOKED, row("t", minted_by="m", expires_at=LATER), FUTURE))
+        revoked = row("t", minted_by="m", expires_at=LATER, revoked_at=PAST)
+        self.assertEqual(judge([revoked, minter, ADMIN], NOW), Refused(tokens.REVOKED, revoked, FUTURE))
+        expired = row("t", expires_at=PAST)
+        self.assertEqual(judge([expired], NOW), Refused(tokens.EXPIRED, expired, PAST))
+
+    def test_the_first_reason_met_is_the_one_given(self):
+        gone = row("m", ("mint:games",), minted_by="a", revoked_at=PAST, expires_at=PAST)
+        self.assertRefused(judge([row("t", minted_by="m", revoked_at=PAST), gone, ADMIN], NOW), tokens.REVOKED)
+        self.assertRefused(judge([row("t", minted_by="m", expires_at=PAST), gone, ADMIN], NOW),
+                           tokens.MINTER_REVOKED)
+        self.assertRefused(judge([row("t", minted_by="m"), gone, row("x")], NOW), tokens.MINTER_REVOKED)
+
     def test_a_chain_that_does_not_reach_an_admin_or_a_server_made_token_is_refused(self):
         self.assertRefused(judge([row("t", minted_by="m")], NOW), tokens.BROKEN_CHAIN)
         self.assertRefused(judge([row("t", minted_by="m"), MINTER], NOW), tokens.BROKEN_CHAIN)

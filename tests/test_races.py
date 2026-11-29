@@ -6,7 +6,9 @@ import re
 import threading
 import time
 import unittest
+from datetime import timezone
 from typing import Any, Callable, List, Tuple
+from unittest import mock
 
 import psycopg
 
@@ -262,6 +264,178 @@ class CreateRaceTest(RaceTestCase):
             self.assertEqual(sorted([self.result(q1)[0], self.result(q2)[0]]), [201, 409])
 
 
+class TokenRaceTest(RaceTestCase):
+    """Minting and revoking at once (design.md §3, and the rulings there): the mint locks the rows of its minter's
+    chain FOR SHARE and judges the minter again, so a token is never minted by a minter whose revocation committed
+    first; share locks never wait for each other and a revocation locks one row, so nothing here can deadlock."""
+
+    def setUp(self):
+        super().setUp()
+        self.org_id, self.org = self.make_token(["write:games", "mint:games"], "Organiser", minted_by=self.admin_id)
+
+    def mint(self, secret: str, scopes=("read:games/a",)) -> Tuple[int, Any, Any]:
+        return self.call("POST", "/v1/tokens", token=secret, body={"label": "Raced", "scopes": list(scopes)})
+
+    def revoke_call(self, secret: str, token_id: str) -> Tuple[int, Any, Any]:
+        return self.call("DELETE", "/v1/tokens/" + token_id, token=secret)
+
+    def count(self) -> int:
+        return self.as_owner("select count(*) from tokens")[0][0]
+
+    def assert_no_transaction_left_open(self) -> None:
+        # As the superuser: pg_stat_activity hides other roles' states from anyone else.
+        self.assertEqual(self.cluster.sql(self.dbname, "select count(*) from pg_stat_activity where "
+                                          f"usename = '{SERVICE}' and state like 'idle in transaction%'"), [(0,)])
+
+    def held_revocation(self, token_id: str) -> psycopg.Connection:
+        held = self.held()
+        held.execute("update tokens set revoked_at = now() where id = %s", (token_id,))
+        return held
+
+    def test_a_mint_waits_for_a_revocation_of_its_admin_minter_and_is_then_refused(self):
+        # The case the lock exists for: what an admin mints does not depend on it, so the judge at use time would
+        # not catch a token minted after the admin's revocation committed.
+        before = self.count()
+        held = self.held_revocation(self.admin_id)
+        q = self.in_thread(lambda: self.mint(self.admin))
+        self.wait_for_waiters(1)
+        held.commit()
+        status, _, body = self.result(q)
+        self.assertEqual((status, body["error"]), (401, "unauthorized"))
+        self.assertEqual(self.count(), before)
+        self.assert_no_transaction_left_open()
+
+    def test_a_mint_waits_for_a_revocation_of_its_mint_minter_and_is_then_refused(self):
+        before = self.count()
+        held = self.held_revocation(self.org_id)
+        q = self.in_thread(lambda: self.mint(self.org))
+        self.wait_for_waiters(1)
+        held.commit()
+        self.assertEqual(self.result(q)[0], 401)
+        self.assertEqual(self.count(), before)
+
+    def test_a_mint_waiting_on_a_revocation_that_rolls_back_goes_through(self):
+        for minter in (self.admin, self.org):
+            held = self.held_revocation(self.admin_id if minter == self.admin else self.org_id)
+            q = self.in_thread(lambda: self.mint(minter))
+            self.wait_for_waiters(1)
+            held.rollback()
+            status, _, body = self.result(q)
+            self.assertEqual(status, 201)
+            self.assertEqual(self.call("GET", "/v1/whoami", token=body["token"])[0], 200)
+
+    def test_a_token_minted_first_stops_the_moment_its_mint_minters_revocation_commits(self):
+        status, _, minted = self.mint(self.org)
+        self.assertEqual(status, 201)
+        held = self.held_revocation(self.org_id)
+        self.assertEqual(self.call("GET", "/v1/whoami", token=minted["token"])[0], 200)   # not committed yet
+        held.commit()
+        self.assertEqual(self.call("GET", "/v1/whoami", token=minted["token"])[0], 401)
+
+    def test_a_revocation_waits_for_a_mint_in_progress_and_neither_deadlocks(self):
+        # Two mints by tokens of one chain (the admin, and the organiser it minted) are held at their inserts, with
+        # their share locks taken; revocations of the top of the chain and of the organiser arrive meanwhile. When
+        # the inserts are let go, the mints commit first and the revocations after: no deadlock, no 500.
+        _, other_admin = self.make_token(["admin"], "Other operator")
+        gate = self.held()
+        gate.execute("lock table tokens in share mode")
+        by_admin = self.in_thread(lambda: self.mint(self.admin))
+        by_org = self.in_thread(lambda: self.mint(self.org))
+        self.wait_for_waiters(2)
+        revoke_admin = self.in_thread(lambda: self.revoke_call(other_admin, self.admin_id))
+        revoke_org = self.in_thread(lambda: self.revoke_call(other_admin, self.org_id))
+        self.wait_for_waiters(4)
+        gate.commit()
+        minted_by_admin, minted_by_org = self.result(by_admin), self.result(by_org)
+        self.assertEqual((minted_by_admin[0], minted_by_org[0]), (201, 201))
+        self.assertEqual((self.result(revoke_admin)[0], self.result(revoke_org)[0]), (200, 200))
+        # The admin's token does not depend on it; the organiser's ends with it (§3).
+        self.assertEqual(self.call("GET", "/v1/whoami", token=minted_by_admin[2]["token"])[0], 200)
+        self.assertEqual(self.call("GET", "/v1/whoami", token=minted_by_org[2]["token"])[0], 401)
+        self.assert_no_transaction_left_open()
+
+    def test_a_minter_that_expires_while_its_mint_waits_is_refused(self):
+        # The minter is judged again at the time of the statement that reads it after the lock, not at the start of
+        # the mint's transaction: here its expiry passes while the mint waits for the row.
+        held = self.held()
+        held.execute("update tokens set label = label where id = %s", (self.org_id,))          # holds the row
+        q = self.in_thread(lambda: self.mint(self.org))
+        self.wait_for_waiters(1)
+        held.execute("update tokens set expires_at = clock_timestamp() + interval '200 milliseconds' "
+                     "where id = %s", (self.org_id,))
+        deadline = time.monotonic() + WAIT
+        while not held.execute("select clock_timestamp() > expires_at from tokens where id = %s",
+                               (self.org_id,)).fetchone()[0]:
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        before = self.count()
+        held.commit()
+        status, _, body = self.result(q)
+        self.assertEqual((status, body["error"]), (401, "unauthorized"))
+        self.assertEqual(self.count(), before)
+
+    def test_a_revocation_waiting_on_another_then_answers_with_the_first_time(self):
+        member_id, _ = self.make_token(["read:games/a"], minted_by=self.org_id)
+        held = self.held_revocation(member_id)
+        q = self.in_thread(lambda: self.revoke_call(self.org, member_id))
+        self.wait_for_waiters(1)
+        held.commit()
+        status, _, body = self.result(q)
+        (first,) = self.as_owner("select revoked_at from tokens where id = %s", (member_id,))[0]
+        self.assertEqual(status, 200)
+        self.assertEqual(body["revoked_at"], first.astimezone(timezone.utc).isoformat().replace("+00:00", "Z"))
+
+    def test_mints_and_revocations_racing_for_real(self):
+        # Two revocations of one token, two mints at once, and a mint racing the revocation of its minter: never a
+        # 500, never a minted token that outlives its minter, and no connection left in a transaction.
+        for r in range(10):
+            org_id, org = self.make_token(["write:games", "mint:games"], minted_by=self.admin_id)
+            member_id, _ = self.make_token(["read:games/a"], minted_by=org_id)
+            r1 = self.in_thread(lambda: self.revoke_call(org, member_id))
+            r2 = self.in_thread(lambda: self.revoke_call(self.admin, member_id))
+            m1 = self.in_thread(lambda: self.mint(org))
+            m2 = self.in_thread(lambda: self.mint(org))
+            a1, a2 = self.result(r1), self.result(r2)
+            self.assertEqual((a1[0], a2[0]), (200, 200))
+            self.assertEqual(a1[2]["revoked_at"], a2[2]["revoked_at"])
+            b1, b2 = self.result(m1), self.result(m2)
+            self.assertEqual((b1[0], b2[0]), (201, 201))
+            self.assertNotEqual(b1[2]["id"], b2[2]["id"])
+            m3 = self.in_thread(lambda: self.mint(org))
+            gone = self.in_thread(lambda: self.revoke_call(self.admin, org_id))
+            c = self.result(m3)
+            self.assertEqual(self.result(gone)[0], 200)
+            self.assertIn(c[0], (201, 401), c)
+            if c[0] == 201:
+                self.assertEqual(self.call("GET", "/v1/whoami", token=c[2]["token"])[0], 401)
+        self.assert_no_transaction_left_open()
+
+
+class TokenLockTimeoutTest(RaceTestCase):
+    """A mint waiting on a row held by another session is bound by the statement limit every call of the service has
+    (server.STATEMENT_TIMEOUT, set short here): it answers 503 and gives its connection back, outside a
+    transaction."""
+
+    def before_start(self):
+        from coffer_service import server as server_module
+        patcher = mock.patch.object(server_module, "STATEMENT_TIMEOUT", "1s")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_a_mint_held_past_the_statement_limit_answers_503_and_frees_its_connection(self):
+        held = self.held()
+        held.execute("select 1 from tokens where id = %s for update", (self.admin_id,))
+        status, headers, body = self.call("POST", "/v1/tokens", token=self.admin,
+                                          body={"label": "x", "scopes": ["read:games"]})
+        self.assertEqual((status, body["error"]), (503, "unavailable"))
+        held.rollback()
+        self.assertEqual(self.as_owner("select count(*) from tokens"), [(1,)])
+        self.assertEqual(self.cluster.sql(self.dbname, "select count(*) from pg_stat_activity where "
+                                          f"usename = '{SERVICE}' and state like 'idle in transaction%'"), [(0,)])
+        self.assertEqual(self.call("POST", "/v1/tokens", token=self.admin,
+                                   body={"label": "x", "scopes": ["read:games"]})[0], 201)
+
+
 class SynchronousCommitTest(RaceTestCase):
     """§4: "Each write transaction turns synchronous_commit on for itself". The test cluster runs with it off, and
     this test's database logs every statement, so the log shows each write transaction's own setting."""
@@ -295,6 +469,9 @@ class SynchronousCommitTest(RaceTestCase):
             "delete": lambda: self.delete("games/a", self.get("games/a")[2]["etag"]),
             "drop": lambda: self.drop("games"),
             "undrop": lambda: self.call("POST", "/v1/collections/games/undrop", token=self.admin),
+            "mint": lambda: self.call("POST", "/v1/tokens", token=self.admin,
+                                      body={"label": "x", "scopes": ["read:games"]}),
+            "revoke": lambda: self.call("DELETE", "/v1/tokens/" + self.admin_id, token=self.admin),
         }
         for name, action in writes.items():
             with self.subTest(write=name):

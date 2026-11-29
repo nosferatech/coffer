@@ -173,6 +173,29 @@ class RateLimitTest(DocsTestCase):
         for i in range(6):
             self.assertEqual(self.put(f"games/x{i}", {}, create=True)[0], 201)
 
+    def test_mints_count_with_puts_and_deletes(self):
+        # "30 writes a minute (puts, deletes and mints together ...)"
+        org_id, org = self.make_token(["write:games", "mint:games"], "Organiser", minted_by=self.admin_id)
+        mint = {"label": "Member", "scopes": ["read:games/a"]}
+        etag = self.put("games/a", {}, token=org, create=True)[2]["etag"]
+        self.assertEqual(self.delete("games/a", etag, token=org)[0], 200)
+        self.assertEqual(self.call("POST", "/v1/tokens", token=org, body=mint)[0], 201)
+        status, headers, body = self.call("POST", "/v1/tokens", token=org, body=mint)
+        self.assertEqual((status, body["error"]), (429, "too_many_writes"))
+        self.assertEqual(self.put("games/b", {}, token=org, create=True)[0], 429)
+        # Listing and revoking are not writes of the limit.
+        member = self.call("GET", "/v1/tokens", token=org)[2]["tokens"][0]["id"]
+        for _ in range(4):
+            self.assertEqual(self.call("GET", "/v1/tokens", token=org)[0], 200)
+            self.assertEqual(self.call("DELETE", "/v1/tokens/" + member, token=org)[0], 200)
+        self.clock.now += 60
+        self.assertEqual(self.call("POST", "/v1/tokens", token=org, body=mint)[0], 201)
+
+    def test_an_admin_mints_without_the_limit(self):
+        for _ in range(6):
+            self.assertEqual(self.call("POST", "/v1/tokens", token=self.admin,
+                                       body={"label": "x", "scopes": ["read:games"]})[0], 201)
+
     def test_a_429_is_logged_with_the_reason(self):
         for name in ("a", "b", "c"):
             self.put(f"games/{name}", {}, token=self.writer, create=True)
@@ -218,6 +241,32 @@ class DatabaseFullTest(DocsTestCase):
         self.assertEqual(self.call("GET", "/v1/collections", token=self.admin)[0], 200)
         self.assertEqual(self.call("DELETE", "/v1/collections/notes", token=self.admin)[0], 200)
         self.assertEqual(self.call("POST", "/v1/collections/notes/undrop", token=self.admin)[0], 200)
+
+    def test_a_mint_gets_507_admin_included_and_listing_and_revoking_keep_working(self):
+        # "every call that adds a row (... a mint ...) gets 507 ... and so do the calls that add no row: revoking a
+        # token"
+        org_id, org = self.make_token(["write:games", "mint:games"], minted_by=self.admin_id)
+        member_id, member = self.make_token(["read:games"], minted_by=org_id)
+        before = self.as_owner("select count(*) from tokens")
+        for secret in (self.admin, org):
+            status, _, body = self.call("POST", "/v1/tokens", token=secret,
+                                        body={"label": "x", "scopes": ["read:games/a"]})
+            self.assertEqual((status, body["error"]), (507, "database_full"))
+        self.assertEqual(self.as_owner("select count(*) from tokens"), before)
+        self.assertEqual(self.call("GET", "/v1/tokens", token=org)[0], 200)
+        self.assertEqual(self.call("DELETE", "/v1/tokens/" + member_id, token=org)[0], 200)
+        self.assertEqual(self.call("DELETE", "/v1/tokens/" + org_id, token=self.admin)[0], 200)
+        self.assertEqual(self.call("GET", "/v1/whoami", token=member)[0], 401)
+
+    def test_a_mint_refused_with_507_takes_no_write_slot(self):
+        org_id, org = self.make_token(["write:games", "mint:games"], minted_by=self.admin_id)
+        mint = {"label": "x", "scopes": ["read:games/a"]}
+        for _ in range(5):
+            self.assertEqual(self.call("POST", "/v1/tokens", token=org, body=mint)[0], 507)
+        self.server.app.size.limit = 2 ** 40
+        self.clock.now += 60
+        for _ in range(3):
+            self.assertEqual(self.call("POST", "/v1/tokens", token=org, body=mint)[0], 201)
 
     def test_507_takes_no_write_slot(self):
         _, writer = self.make_token(["write:games"])

@@ -79,7 +79,7 @@ class RulesOfEveryAnswerTest(ServiceTestCase):
 
     def test_the_route_is_checked_before_the_token(self):
         # §5: the route (1) before the token (3): an unknown route without a token is 404, not 401.
-        self.assertEqual(self.call("GET", "/v1/tokens")[0], 404)
+        self.assertEqual(self.call("GET", "/v1/nothing")[0], 404)
         self.assertEqual(self.call("DELETE", "/v1/whoami")[0], 405)
 
     def test_a_request_the_standard_library_cannot_parse_keeps_the_rules(self):

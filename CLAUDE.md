@@ -33,7 +33,8 @@ worktrees, CI, testing).
 - `bash ci/check.sh`: the whole check, the one CI runs and the one to run before a pull request. It ends with one verdict line,
   `check: OK` or `check: FAILED`.
 - The tests start their own throwaway Postgres cluster in a temporary folder. They need the server binaries (`initdb`, `pg_ctl`,
-  `postgres`) from one install: set `PG_BIN`, or have Homebrew's `postgresql@18` or `/usr/lib/postgresql/<version>/bin`.
+  `postgres`, and `psql` for the migrations) from one install: set `PG_BIN`, or have Homebrew's `postgresql@18` or
+  `/usr/lib/postgresql/<version>/bin`. Run them inside a virtualenv that has `requirements.txt` installed.
 
 ## Landing
 

@@ -33,6 +33,10 @@ Rules:
 
 A token is `coffer_` followed by 43 random characters (32 random bytes), shown once when it is minted. Coffer stores only its SHA-256 hash, with a random id (the handle used to list and revoke it), a label, its scopes, an optional expiry, the token that minted it and the time it was created or revoked. It is sent as `Authorization: Bearer <token>`. A missing, unknown, expired or revoked token gets 401. A token is too long to guess, so failed attempts are not counted or limited.
 
+- **The id** is 16 lowercase hexadecimal digits (64 random bits), made by the service.
+- **The label** has 1 to 200 characters, no spaces at either end, no control character and no line or paragraph separator (U+2028, U+2029), because it is written into log lines and history.
+- **The 401 answer** is `unauthorized`, with `WWW-Authenticate: Bearer`. Its message says whether the header was missing or malformed, but not which of unknown, expired or revoked; the service's log line says which.
+
 **One rule makes the scopes nest: a permission covers everything weaker or narrower than itself.**
 - `admin` covers everything: every `write`, `read` and `mint` on every path, plus creating and dropping collections and managing every token.
 - `write:<path>` covers `read:<path>`, and creating, changing and deleting documents at that path.
@@ -42,7 +46,7 @@ A token is `coffer_` followed by 43 random characters (32 random bytes), shown o
 - A token with `mint:<path>` can mint a token whose scopes are `read:<q>` or `write:<q>`, where `<q>` is at or below `<path>` **and the minting token itself holds that scope** (its own `write` covers `read`, so a token with `write:games/sheets` and `mint:games/sheets` can mint `read` or `write` at any path under `games/sheets`, and nothing wider).
 - It can never mint `admin` or `mint`, so delegation stops after one step. Only an admin mints those.
 - It can list and revoke only the tokens it minted. An admin sees and revokes all of them.
-- **A token minted by a `mint` token lives only as long as its minter.** When the minter is revoked or expires, every token it minted stops working at once. A minted token's expiry cannot be later than its minter's: a later one asked for is shortened to the minter's, and the answer says the expiry it got. `whoami` and the token list report this effective expiry. So revoking a leaked minting token also ends every token made with it, including any a thief made. Replacing a minting token therefore means minting its tokens again. A token minted by an admin does not depend on that admin token.
+- **A token minted by a `mint` token lives only as long as its minter.** When the minter is revoked or expires, every token it minted stops working at once. A minted token's expiry cannot be later than its minter's: a later one asked for is shortened to the minter's, and the answer says the expiry it got. `whoami` and the token list report this effective expiry. So revoking a leaked minting token also ends every token made with it, including any a thief made. Replacing a minting token therefore means minting its tokens again. A token minted by an admin does not depend on that admin token. The check follows the minters upwards until it reaches one that holds `admin` or one made on the server: every minter on the way must be neither revoked nor expired, and the earliest expiry among them caps the token's. In data the API writes that is one step, since only an admin mints a `mint` token; a chain that ends anywhere else is refused.
 
 An example, for a group that keeps one document per member in `games/sheets`:
 
@@ -60,7 +64,7 @@ Scope a token to the collection it needs, not to a whole subtree, so that a coll
 ## 4. Versions, history and conflicts
 
 - Every document path has a series of versions numbered 1, 2, 3 and so on. A put adds the next version. A delete adds a **tombstone** version (no content). Old versions are never changed or removed.
-- **Each version has an etag**: its number and a short random id made when it is written, for example `7-3fa9c2e1`. The etag, not the bare number, says which version a writer is working from. A number alone can come back with different content, after a crash that loses the newest commit or after the database is restored from an older backup; the random id makes the two tell apart, so a client holding a stale copy sees a conflict instead of silently overwriting.
+- **Each version has an etag**: its number and a short random id made when it is written, for example `7-3fa9c2e1`. The random id is exactly 8 lowercase hexadecimal digits. The etag, not the bare number, says which version a writer is working from. A number alone can come back with different content, after a crash that loses the newest commit or after the database is restored from an older backup; the random id makes the two tell apart, so a client holding a stale copy sees a conflict instead of silently overwriting.
 - **Reading** a document returns the newest version, unless it is a tombstone (404). `?version=N` returns an old one.
 - **Restoring one version.** The tool reads an old version and puts it back as a new version on top (`coffer restore-version <path> <version>`). The old versions stay.
 - **Each version records which token wrote it** and when, so history shows who changed what.
@@ -74,7 +78,7 @@ Scope a token to the collection it needs, not to a whole subtree, so that a coll
 
 ## 5. The HTTP API
 
-All paths start with `/v1`. Bodies are JSON. Errors are `{"error": "<code>", "message": "<text>"}`, with extra fields where noted. Every answer carries `Cache-Control: no-store`. The service sends no CORS headers: pages that use it are meant to be served from the same hostname (section 10).
+All paths start with `/v1`. Bodies are JSON. Errors are `{"error": "<code>", "message": "<text>"}`, with extra fields where noted. Every answer carries `Cache-Control: no-store`. The service sends no CORS headers: pages that use it are meant to be served from the same hostname (section 10). Times are written in ISO 8601, in UTC, with a `Z`.
 
 **A document is always written in the same shape**, in a read, a listing, a history and a backup file:
 
@@ -88,7 +92,7 @@ A tombstone has `"deleted": true` and no `body`. A listing and a history leave `
 | Call | Needs | What it does |
 | --- | --- | --- |
 | `GET /v1/health` | nothing | Answers 200 when the service and database are up |
-| `GET /v1/whoami` | any token | The token's label, scopes and expiry, so a page knows whether to offer saving |
+| `GET /v1/whoami` | any token | `{"id": ..., "label": ..., "scopes": [...], "expires": ...}`: the token's id, label, scopes and effective expiry (`null` when it has none, section 3), so a page knows whether to offer saving |
 | `GET /v1/docs/<document path>` | read | The newest version. `?version=N` for an old one (a tombstone version answers 200 with `deleted`) |
 | `PUT /v1/docs/<document path>` | write | Adds a version (section 4) |
 | `DELETE /v1/docs/<document path>` | write | Adds a tombstone (needs `If-Match`) |
@@ -122,10 +126,12 @@ A token without the scope for a path gets 403 whether or not anything is there, 
 
 **Error codes a client can act on.** 404 comes as `not_found` (never existed), `deleted` (the newest version is a tombstone; the answer carries its `version` and `etag`) or `collection_dropped`. 412 is `version_conflict` with the `current` version's number, etag, time, writer and whether it is a tombstone. 409 is a collection path that clashes with another. 400 is invalid JSON, a body that is not an object, a `\u0000`, or a bad path.
 
+**Error codes of the service itself.** An unknown address is 404 `not_found`, and a known address with another method is 405 `method_not_allowed` with `Allow`. 401 is `unauthorized` (section 3). A request that does not arrive whole within the service's request deadline (30 seconds, however slowly its bytes come) is 408 `request_timeout`. 503 is `busy` when every request slot is in use (the setting `max_connections`; the answer comes at once, with `Retry-After`), and `unavailable` when the database cannot be reached or gives no connection in time. 500 is `internal`, for a fault of the service.
+
 **Limits, all settings.** They exist so that a leaked token cannot fill the server's disk: every write adds a row that the API can never remove.
 - A document is at most 256 KiB, also each document inside a restore file, and a restore file at most 16 MiB (413).
 - A token may make 30 writes a minute (puts, deletes and mints together, and each document a restore would write), counted in memory; more get 429 with `Retry-After`, and a restore that would pass the limit is refused whole. Admin tokens are exempt.
-- When the database is larger than a set size (1 GiB by default, checked at most once a minute), every call that adds a row (a put, a delete, a restore, a mint, creating a collection) gets 507 until an admin makes room. Reads keep working, and so do the calls that add no row: revoking a token, dropping and undropping a collection. Making room is: revoke the token that caused it, delete its rows in SQL, and rewrite the table (`VACUUM FULL`), because Postgres does not give space back to the disk on a delete alone.
+- When the database is larger than a set size (1 GiB by default, checked at most once a minute), every call that adds a row (a put, a delete, a restore, a mint, creating a collection) gets 507 until an admin makes room. Reads keep working, and so do the calls that add no row: revoking a token, dropping and undropping a collection. Making room is: revoke the token that caused it, delete its `versions` rows in SQL, and rewrite the table (`VACUUM FULL`), because Postgres does not give space back to the disk on a delete alone. The token's own row stays: it cannot be deleted while versions or tokens it minted point at it (section 7), and a revoked token is harmless.
 
 ## 6. Backup and restore of collections
 
@@ -181,13 +187,35 @@ One Postgres database. The service connects as a dedicated login.
 - `tokens`: `id`, `token_hash` (unique), `label`, `scopes` (text array), `minted_by` (a token id, empty for the first admin token), `created_at`, `expires_at`, `revoked_at`.
 - `versions`: `path`, `version` (together the primary key), `write_id` (the random part of the etag), `body` (jsonb, empty for a tombstone), `kind` (`put` or `delete`), `written_at`, `token_id` (empty for a version loaded from a backup), `writer` (the token's label, kept as text so history survives a revoked token or a restore elsewhere).
 
+**Checks and keys in the tables**, as a backstop behind the service's own checks:
+- Paths follow the segment rules of section 2 (a version's path has at least two segments) and are compared byte by byte (collation `C`), so listings and prefix searches do not depend on the database's locale.
+- `tokens.id` is 16 lowercase hexadecimal digits, `token_hash` 32 bytes, `label` 1 to 200 characters, and `scopes` holds at least one scope and no null.
+- `versions.write_id` is 8 lowercase hexadecimal digits, `version` is at least 1, `kind` is `put` or `delete`, `body` is present exactly for a `put` and is then a JSON object.
+- `tokens.minted_by` and `versions.token_id` are foreign keys to `tokens.id` (no action on delete). So a token row cannot be deleted while a version or a token it minted points at it; an abusive token is revoked, and its versions are what is deleted when room is made (section 5).
+
 **The service's login can add rows and can change two columns, nothing more.** It gets `SELECT` and `INSERT` on the three tables, `UPDATE` on `tokens.revoked_at` only and on `collections.dropped_at` only, and no `DELETE` anywhere. So even a bug or a stolen token cannot rewrite history or widen a token's scopes. The newest version of a path is the row with the highest `version`. The repository carries these grants as a SQL file that takes the login's name; the migrations are run by the database's owner, not by the service's login, and the tests run the service as a login that holds exactly these grants. A deployment must not put the login in a group or role that holds wider rights on these tables.
+
+**One rule says what the login may be, and it is checked twice.** A migration creates the SQL function `public.coffer_login_problems(login)` (it runs with its caller's rights and a fixed `search_path`), which lists what is wrong with a login, counting rights granted to `PUBLIC`:
+- a role attribute beyond `LOGIN` (superuser, `CREATEROLE`, `CREATEDB`, `REPLICATION`, `BYPASSRLS`);
+- membership in any role, since a member can `SET ROLE` to a role even when it does not inherit its rights;
+- owning the database (and so, through `pg_database_owner`, the schema `public`), the schema, one of the three tables or the function itself;
+- the right to create objects: `CREATE` on the database, `CREATE` on the schema `public`, or an existing schema named like the login. Each lets the login plant an object that another role's unqualified name finds first: a function in `public` that matches a call better than the catalog's, or a table in a schema that `"$user"` in the default `search_path` reads first;
+- an object in the schema `public` that belongs to neither the owner of the tables nor a superuser;
+- on the three tables, any right beyond `SELECT`, `INSERT` and the two column updates, and any of these missing.
+
+The grants file grants, then calls the function, and stops with nothing changed if it lists anything. The service calls it for itself when it starts (section 8). The login also gets `EXECUTE` on the function.
+
+**The owner runs nothing that resolves in `public` until the schema is shown clean.** Before the first migration and before the grants, a check that reads only the catalog (under the `search_path` `pg_catalog, pg_temp`, so that nothing it calls can be found in `public`) makes sure that every function (procedures and aggregates included), relation, type and operator in the schema `public` belongs to the role running it or to a superuser, and that no other role can create in `public`. Otherwise it refuses, naming what it found, and runs nothing. A revoke does not remove an object made before it, and a function another role left in `public` can match a later unqualified call better than the catalog's own and run with the rights of whoever made the call. Objects a superuser owns are allowed, so that an extension installed in `public` does not block the set-up; the schema itself, which belongs to `pg_database_owner`, counts as the database owner's. The grants file makes the same check when it is run directly with `psql`, and `coffer_login_problems` reports such objects too (as owned by another role than the owner of the tables or a superuser), so the service's start check sees them. A superuser cannot run the migrations or the grants over objects the owner made: that would run the owner's functions with a superuser's rights.
+
+**The tables live in the schema `public`.** The migrations run with the `search_path` `public, pg_temp`, and so does every session of the service, so neither a schema named like the login nor a temporary table can stand in for a table.
 
 ## 8. Running it: settings, two instances, a public deployment
 
-**What the service needs.** Python 3.9 or later with `psycopg`, a Postgres database prepared with the migrations and the grants of section 7, and a settings file. The settings are JSON, and an unknown key is refused: the connection string (without a password; the password comes from the login's own password file), the listen address and port, whether this instance serves admin, and the limits of section 5. It is one program with the standard library's HTTP server and no web framework.
+**What the service needs.** Python 3.9 or later with `psycopg`, Postgres 15 or later, a database prepared with the migrations and the grants of section 7, and a settings file. The settings are JSON, and an unknown key is refused: the connection string (without a password; the password comes from the login's own password file), the listen address and port, whether this instance serves admin (`serves_admin`, required, with no default, so that a public instance never serves admin by omission), and the limits of section 5. Two optional settings bound the process: `pool_size` (database connections, 8 by default) and `max_connections` (requests served at once, 32 by default; one more gets 503 `busy` at once). It is one program with the standard library's HTTP server and no web framework.
 
-**The first admin token** is made by a command run on the server, against the database, not through the API (section 3).
+**The service checks its own rights when it starts.** Before it serves anything it calls `coffer_login_problems` for its own login (which also reports objects in `public` that another role owns, section 7), and if the list is not empty it logs it and exits instead of starting. So a right granted after the grants file ran, to the login or to `PUBLIC`, or default privileges that gave the login rights on the tables when the migrations made them, stop the next start rather than going unnoticed. The check needs the database: the service waits for it up to 30 seconds and does not start without it.
+
+**The first admin token** is made by a command run on the server, against the database, not through the API (section 3). It makes the same check of the login first.
 
 **Admin power can be kept on a private network: run the same program twice.** An instance has a setting that says whether it serves admin.
 - The *public instance* does not: it refuses any token with the `admin` scope (403 `admin_not_served`). Nothing else differs. Every call that needs admin (collections, a restore that creates a collection or loads history, a backup with history) then answers 403 there to any token, and everything a `mint`, `write` or `read` token may do works.
@@ -250,8 +278,8 @@ Coffer is often used from a static web page that is served next to it. What foll
 
 Each step is one pull request. This list is kept true as steps land.
 
-1. **Skeleton and tokens** (not built): settings, the server, the database tables with their grants, the migration runner, the test harness with its throwaway database, `GET /v1/health`, the first admin token command, token checking, `GET /v1/whoami`, and the scope rules of section 3.
+1. **Skeleton and tokens** (built): settings, the server, the database tables with their grants, the migration runner, the test harness with its throwaway database, `GET /v1/health`, the first admin token command, token checking (with the minter rule), `GET /v1/whoami`, and the scope rules of section 3. Also the setting that says whether an instance serves admin, with its refusal of admin tokens (403 `admin_not_served`, section 8), brought forward from step 3 so that the token check is whole in one place. The limits of section 5 are settings already; they are enforced from step 2.
 2. **Collections and documents** (not built): creating, dropping and undropping collections; get, put, delete, listing and history of documents; etags and the version check with its race; the fixed order of checks, the error codes and the limits of section 5.
-3. **Minting and instances** (not built): minting, listing and revoking tokens with the `mint` rules and the minter rule; the public and the admin instance.
+3. **Minting and instances** (not built): minting, listing and revoking tokens with the `mint` rules and the minter rule; the public and the admin instance (the setting and the refusal of admin tokens are built in step 1).
 4. **Backup, restore and the tool** (not built): backup with and without history, restore without history, and the `coffer` command line tool with `restore-version` and the directory form.
 5. **Loading a backup with history** (not built, and not scheduled: section 6 has its rules).

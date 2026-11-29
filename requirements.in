@@ -1,0 +1,6 @@
+# The service's only dependencies (Python 3.9 to 3.14). requirements.txt is compiled from this file, with every
+# transitive dependency pinned and hash-checked:
+#   pip-compile --generate-hashes --allow-unsafe requirements.in -o requirements.txt
+# Compile it with Python 3.9, the oldest supported version, so that every pin also installs there.
+psycopg[binary]==3.2.13
+psycopg-pool==3.2.8

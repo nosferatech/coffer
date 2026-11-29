@@ -556,5 +556,102 @@ class PublicSchemaTest(EmptyDatabase):
         self.assertIn("public.planted()", problems[0])
 
 
+class SuperuserAdviceTest(EmptyDatabase):
+    """The check of public refuses a superuser running the scripts over a database another role owns (design.md §7:
+    "A superuser cannot run the migrations or the grants over objects the owner made"). Its advice must then be to
+    run them as the database's owner: revoking the owner's CREATE, or giving the owner's tables to the superuser,
+    would break the set-up."""
+
+    def test_migrations_run_by_a_superuser_say_to_run_them_as_the_owner(self):
+        with self.assertRaises(SqlError) as caught:
+            migrate.migrate(self.super_dsn)
+        message = str(caught.exception)
+        self.assertIn(f"run it as the database's owner, {OWNER}", message)
+        self.assertNotIn("Revoke CREATE", message)
+        self.assertEqual(self.as_owner("select to_regclass('public.tokens')"), [(None,)])
+        migrate.migrate(self.owner_dsn)                          # the advice, followed, works
+
+    def test_grants_run_by_a_superuser_say_to_run_them_as_the_owner(self):
+        migrate.migrate(self.owner_dsn)
+        with self.assertRaises(SqlError) as caught:
+            migrate.grant(self.super_dsn, SERVICE)
+        message = str(caught.exception)
+        self.assertIn(f"run it as the database's owner, {OWNER}", message)
+        self.assertNotIn("given to postgres", message)
+        self.assertNotIn("Revoke CREATE", message)
+        migrate.grant(self.owner_dsn, SERVICE)
+
+    def test_the_owner_still_gets_the_advice_to_revoke(self):
+        login = "t_" + uuid.uuid4().hex[:10]
+        self.cluster.sql("postgres", f"create role {login} login")
+        self.addCleanup(self.cluster.sql, "postgres", f"drop role {login}")
+        self.addCleanup(self.cluster.sql, self.dbname, f"revoke create on schema public from {login}")
+        self.as_owner(f"grant create on schema public to {login}")
+        with self.assertRaisesRegex(SqlError, f"can create in the schema public: {login}. Revoke CREATE on public "
+                                              "from them first"):
+            migrate.migrate(self.owner_dsn)
+
+
+class CreationInFlightTest(EmptyDatabase):
+    """design.md §7: the check of public also refuses while another session holds a lock on the schema public. Every
+    creation in public holds one until it commits, so a creation begun before CREATE was revoked, and not yet
+    committed, cannot commit unseen between the check and the migrations."""
+
+    def role(self) -> str:
+        name = "t_" + uuid.uuid4().hex[:10]
+        self.cluster.sql("postgres", f"create role {name} login")
+        self.addCleanup(self.cluster.sql, "postgres", f"drop role {name}")
+        self.addCleanup(self.cluster.sql, self.dbname, f"drop owned by {name}")
+        return name
+
+    def open_creation(self, login: str) -> psycopg.Connection:
+        """A transaction of `login` that has created a function in public and is left open, with CREATE revoked
+        after it (the README's revoke, done while the transaction is open)."""
+        self.as_owner(f"grant create on schema public to {login}")
+        conn = psycopg.connect(self.cluster.dsn(self.dbname, login))
+        self.addCleanup(conn.close)
+        conn.execute("create function public.array_position(a text[], b text) returns integer "
+                     "language sql as 'select 1'")
+        self.as_owner(f"revoke create on schema public from {login}")
+        return conn
+
+    def test_an_uncommitted_creation_stops_the_migrations_before_any_runs(self):
+        login = self.role()
+        conn = self.open_creation(login)
+        with self.assertRaisesRegex(SqlError, f"a transaction of {login} is creating objects in the schema public"):
+            migrate.migrate(self.owner_dsn)
+        conn.commit()                                            # the commit after the check: nothing ran
+        self.assertEqual(self.as_owner("select to_regclass('public.tokens'), to_regclass('public.schema_migrations')"),
+                         [(None, None)])
+        with self.assertRaisesRegex(SqlError, "array_position"):  # and now the ordinary check sees the function
+            migrate.migrate(self.owner_dsn)
+
+    def test_an_uncommitted_creation_stops_the_grants(self):
+        migrate.migrate(self.owner_dsn)
+        login = self.role()
+        conn = self.open_creation(login)
+        with self.assertRaisesRegex(SqlError, f"a transaction of {login} is creating objects in the schema public"):
+            migrate.grant(self.owner_dsn, SERVICE)
+        conn.rollback()
+        migrate.grant(self.owner_dsn, SERVICE)                    # once it has ended without the object
+
+    def test_the_service_at_work_and_a_dump_do_not_stop_the_scripts(self):
+        # Sessions that only use Coffer's tables hold no lock on the schema: the service in the middle of a write
+        # (row locks, an insert not yet committed) and a dump's ACCESS SHARE on every table.
+        migrate.migrate(self.owner_dsn)
+        migrate.grant(self.owner_dsn, SERVICE)
+        self.as_owner("insert into collections (path) values ('games')")
+        with psycopg.connect(self.service_dsn) as writer, psycopg.connect(self.owner_dsn) as dump:
+            writer.execute("select dropped_at from collections where path = 'games' for share")
+            writer.execute("insert into tokens (id, token_hash, label, scopes) values "
+                           "('0123456789abcdef', %s, 'writer', '{admin}')", (HASH,))
+            writer.execute("insert into versions (path, version, write_id, body, kind, token_id, writer) values "
+                           "('games/a', 1, '00000000', '{}', 'put', '0123456789abcdef', 'writer')")
+            dump.execute("lock table public.collections, public.tokens, public.versions, public.schema_migrations "
+                         "in access share mode")
+            self.assertEqual(migrate.migrate(self.owner_dsn), [])
+            migrate.grant(self.owner_dsn, SERVICE)
+
+
 if __name__ == "__main__":
     unittest.main()

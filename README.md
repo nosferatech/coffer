@@ -21,9 +21,9 @@ tool come in the next steps.
   - the **service login**, which the service connects as. It gets exactly the rights of `db/grants.sql` (design.md
     §7): it can add rows and change two columns, and never delete or rewrite anything. Give it nothing else. The
     grants script and the service's own start check (design.md §7, §8) refuse a login with any role attribute
-    beyond `LOGIN`, a member of any other role (a member can `SET ROLE` to it), the owner of the database, the schema
-    or a table, a login that can create objects (`CREATE` on the database or on the schema `public`, including
-    through `PUBLIC`), and a login with a schema named after it.
+    beyond `LOGIN`, a member of any other role or a login another role is a member of (a member can `SET ROLE`), the
+    owner of the database, the schema or a table, a login that can create objects (`CREATE` on the database or on the
+    schema `public`, including through `PUBLIC`), and a login with a schema named after it.
 
 Neither connection string holds a password: give each login a password in Postgres and put it in that login's
 password file (`~/.pgpass`, or `passfile=` in the connection string), or use a local `peer` login.
@@ -69,7 +69,10 @@ python3 migrate.py "host=localhost dbname=coffer user=coffer_owner" --grant coff
 `migrate.py` needs only the standard library and `psql` (from `$PSQL` or the `PATH`). It checks the schema `public`
 first (above), and refuses a database whose encoding is not `UTF8`, or a run by a role other than the database's owner
 (it then says to run it as the owner). Every script it runs uses the `search_path` `pg_catalog, pg_temp` and names
-Coffer's objects in full, so nothing another role puts in `public` can be picked up by it. Each migration runs in one transaction together with the row that records it, an applied migration that has changed since is refused, and the
+Coffer's objects in full, so nothing another role puts in `public` can be picked up by it; it uses its bookkeeping
+table (`public.schema_migrations`) only when that is an ordinary table of the owner, and the grants call the login check
+only when the owner made it. A statement waits at most 30 seconds for a lock, then the run stops and says so: look for an
+unfinished or prepared transaction (`pg_prepared_xacts`). Each migration runs in one transaction together with the row that records it, an applied migration that has changed since is refused, and the
 grants leave the login with exactly the rights of `db/grants.sql`, taking back anything else it held on the three
 tables and refusing a login that could reach more.
 

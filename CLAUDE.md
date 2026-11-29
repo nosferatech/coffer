@@ -28,8 +28,9 @@ worktrees, CI, testing).
    good one through.
 6. **Migrations name everything in full.** They run under the `search_path` `pg_catalog, pg_temp` (`migrate.py` sets it), so
    every object in the schema `public` is written `public.<name>`; an unqualified name fails loudly instead of resolving
-   to whatever another role put in `public` (`docs/design.md` §7). A migration is frozen once a release is deployed:
-   change the schema with a new file in `db/migrations/`.
+   to whatever another role put in `public` (`docs/design.md` §7). Objects are made with a plain `create`: never `if not
+   exists` or `or replace`, which would use or replace an object someone else made under that name (a test fails on
+   either). A migration is frozen once a release is deployed: change the schema with a new file in `db/migrations/`.
 
 ## Commands
 

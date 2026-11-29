@@ -411,7 +411,9 @@ coffer restore --dir ./snapshot [games/sheets]           # paths restore only wh
   a viewer that shows such characters.
 - **Restoring from a folder** sends only what the folder's index knows, plus what you name after the folder: a file
   in a collection the index does not list stops the restore unless you name that collection or document, and a
-  collection is created only when you name it (`coffer restore --dir ./snapshot games/new`). Each etag comes from the
+  collection is created only when you name it (`coffer restore --dir ./snapshot games/new`; when one is missing,
+  the report prints the command that names them all). A document you name by its path is remembered in the index as
+  that document, not as its whole collection. Each etag comes from the
   index: an edited file becomes a new version if the store has not changed since, and a conflict (exit 20, nothing
   written) if it has. A new file in a listed collection can create a document but never overwrite one without
   `--force`. It reads only `.json` files inside collection folders, skips dot-folders such as `.git`, and refuses

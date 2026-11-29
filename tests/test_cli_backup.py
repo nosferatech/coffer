@@ -730,14 +730,19 @@ class RoundTripTest(BackupTestCase):
 
     def test_no_refresh_after_a_dry_run_and_with_no_refresh(self):
         self.coffer("backup", "games", "--dir", "snap")
-        self.write("snap/games/sheets/bob.json", '{"hp": 30}\n')
+        self.put("games/sheets/bob", {"hp": 4}, etag=self.etags["games/sheets/bob"])    # a refresh would write it
+        self.write("snap/games/sheets/alice.json", '{"hp": 8, "name": "Alice"}\n')
         before = tree(self.snap)
-        self.coffer("restore", "--dir", "snap", "--dry-run")
+        ran = self.coffer("restore", "--dir", "snap", "--dry-run")
+        self.assertNotIn("refresh", ran.err)
         self.assertEqual(tree(self.snap), before)
         ran = self.coffer("restore", "--dir", "snap", "--no-refresh")
-        self.assertNotIn("refreshed", ran.err)
+        self.assertIn("documents updated (1):\n  games/sheets/alice", ran.out)
+        self.assertNotIn("refresh", ran.err)
         self.assertEqual(tree(self.snap), before)
-        self.coffer("restore", "b.json", "--no-refresh", expect=EXIT["usage"])
+        self.coffer("backup", "games", "-o", "b.json")
+        ran = self.coffer("restore", "b.json", "--no-refresh", expect=EXIT["usage"])
+        self.assertIn("--no-refresh goes with --dir", ran.err)
 
     def test_a_refresh_that_fails_leaves_the_restore_applied_with_a_warning(self):
         self.coffer("backup", "games", "--dir", "snap")

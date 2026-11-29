@@ -608,11 +608,16 @@ class ScanMemoryTest(unittest.TestCase):
             "a string body of non-ASCII": env + b'"' + "\u00e9".encode() * ((m - 200) // 2) + b'"' + tail,
             "a number body": env + b"9" * (m - 200) + tail,
         }
+        import time
         for name, raw in cases.items():
             with self.subTest(name):
                 self.assertGreater(len(raw), m - 300)
+                started = time.monotonic()
                 peak = self.peak(lambda r: backupfile.parse(r, 256 * 1024, 10000), raw)
                 self.assertLess(peak, m, name)                        # broken: 205 MiB to 1.4 GiB; fixed: KiB
+                # Each is refused within its bound: about 0.1 s. Scanning a 16 MiB string body to its end takes
+                # 1.5 s even without keeping state.
+                self.assertLess(time.monotonic() - started, 0.5, name)
 
     def test_a_valid_16_mib_file_of_escape_heavy_bodies(self):
         # 63 documents, each a 256 KiB body of escaped quotes: each is checked, one at a time.
@@ -622,6 +627,17 @@ class ScanMemoryTest(unittest.TestCase):
         self.assertGreater(len(raw), self.M16 - 256 * 1024)
         peak = self.peak(lambda r: backupfile.parse(r, 256 * 1024, 10000), raw)
         self.assertLess(peak, 8 * 1024 * 1024)                       # one body at a time: about 1 MiB
+
+    def test_a_valid_16_mib_file_of_escaped_backslashes_is_parsed_in_linear_time(self):
+        # 63 bodies of 256 KiB, each a string of escaped backslashes: about 2 s. A string scan that looked for the
+        # closing quote again after every escape took 40 s here: quadratic in each string.
+        import time
+        body = b'{"x":"' + b"\\\\" * ((256 * 1024 - 10) // 2) + b'"}'
+        docs = b",".join(b'{"path":"a/b/d%d","body":%s}' % (i, body) for i in range(63))
+        raw = b'{"format":"coffer-backup/1","collections":[{"path":"a/b","documents":[' + docs + b"]}]}"
+        started = time.monotonic()
+        self.assertEqual(len(backupfile.parse(raw, 256 * 1024, 10000).collections[0].documents), 63)
+        self.assertLess(time.monotonic() - started, 15)
 
     def test_a_put_body_of_256_kib(self):
         # values.document, as a put calls it: escaped quotes, terminated and not; non-ASCII escapes.

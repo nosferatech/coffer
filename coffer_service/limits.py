@@ -9,7 +9,7 @@ import math
 import threading
 import time
 from collections import deque
-from typing import Callable, Deque, Dict, Optional, Set
+from typing import Callable, Deque, Dict, List, Optional, Set
 
 WINDOW = 60.0           # seconds: the rate limit's sliding window
 SIZE_EVERY = 60.0       # seconds: the database's size is measured at most this often
@@ -25,9 +25,10 @@ class RateLimiter:
         self._lock = threading.Lock()
         self._seen: Dict[str, Deque[float]] = {}
 
-    def take(self, key: str, n: int = 1, record: bool = True) -> Optional[int]:
-        """None when `key` may make `n` more writes now (and, with `record`, counts them); otherwise the whole
-        seconds until it may (at least 1), and nothing is counted. All or nothing: `n` writes fit or none do."""
+    def take(self, key: str, n: int = 1, record: bool = True, stamps: Optional[List[float]] = None) -> Optional[int]:
+        """None when `key` may make `n` more writes now (and, with `record`, counts them, adding the moment they are
+        counted at to `stamps` when it is given); otherwise the whole seconds until it may (at least 1), and nothing
+        is counted. All or nothing: `n` writes fit or none do."""
         with self._lock:
             now = self.clock()
             if len(self._seen) > 4096:
@@ -47,9 +48,19 @@ class RateLimiter:
                 if times is None:
                     times = self._seen[key] = deque()
                 times.extend([now] * n)
+                if stamps is not None:
+                    stamps.append(now)
             elif times is not None and not times:
                 del self._seen[key]
             return None
+
+    def give_back(self, key: str, at: float) -> None:
+        """Uncount one write `key` was counted for at the moment `at` (a stamp `take` gave): for a request refused
+        later by a limit whose refusal takes no slot (503 `busy`, §5)."""
+        with self._lock:
+            times = self._seen.get(key)
+            if times is not None and at in times:
+                times.remove(at)
 
     def _sweep(self, now: float) -> None:
         for key in [k for k, t in self._seen.items() if not t or t[-1] <= now - self.window]:

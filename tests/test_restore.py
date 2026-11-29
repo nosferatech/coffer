@@ -851,12 +851,13 @@ class RestoreLimitTest(RestoreTestCase):
 
 class BulkCallsTest(RestoreTestCase):
     """The rulings on §5: at most `max_bulk_requests` backups and restores (dry runs included) in flight in an
-    instance, and at most one per token, admin included; one more is answered 503 `busy` at once, at the limits step,
-    before any of its body is read. The place is given back on every way out."""
+    instance, and at most one per token, admin included; one more is answered 503 `busy` at once. The place is taken
+    once the body has arrived, before it is parsed, so a body that arrives slowly or never holds none; and it is given
+    back on every way out. A restore's write slot is taken at step 5, before its body is read; a 503 gives it back."""
 
     extra_settings = {"max_bulk_requests": 2, "writes_per_minute": 3}
     max_connections = 16
-    pool_size = 4
+    pool_size = 6
 
     def setUp(self):
         super().setUp()
@@ -864,77 +865,110 @@ class BulkCallsTest(RestoreTestCase):
         self.server.app.limiter.clock = self.clock
         self.server.request_deadline = 600
         self.create("games")
+        self.create("notes")
         self.body = json.dumps(file_of(coll("games", doc("games/a", {"n": 1})))).encode()
 
     def token(self) -> str:
-        return self.make_token(["write:games", "read:games"])[1]
+        return self.make_token(["write:games", "read:games", "write:notes"])[1]
 
     def in_flight(self) -> int:
         return len(self.server.app.bulk._in_flight)
 
-    def wait_in_flight(self, n: int) -> None:
+    def wait_for(self, condition, what: str) -> None:
         import time
         deadline = time.monotonic() + 30
-        while self.in_flight() != n:
-            self.assertLess(time.monotonic(), deadline, f"never {n} bulk calls in flight")
+        while not condition():
+            self.assertLess(time.monotonic(), deadline, what)
             time.sleep(0.01)
 
-    def hold(self, token: str, query: str = "") -> "socket.socket":
-        """A restore whose body has not all arrived: it holds its place while the service waits for the rest."""
-        import socket
+    def in_thread(self, fn):
+        import queue
+        import threading
+        out = queue.Queue()
+        threading.Thread(target=lambda: out.put(fn()), daemon=True).start()
+        return out
+
+    def gate(self) -> "psycopg.Connection":
+        """A row lock on games held open: a restore into it waits there, with its body read and its place taken."""
+        conn = psycopg.connect(self.owner_dsn)
+        self.addCleanup(conn.close)
+        conn.execute("select 1 from collections where path = 'games' for update")
+        return conn
+
+    def held_restore(self, token: str, name: str = "held"):
+        """A restore of its own document into games, run on a thread of its own."""
+        body = json.dumps(file_of(coll("games", doc("games/" + name, {"n": 1}))))
+        return self.in_thread(lambda: self.restore(body, token=token))
+
+    def stall(self, token: str, query: str = "") -> socket.socket:
+        """A restore whose headers and first bytes have come and whose body never finishes."""
         s = socket.create_connection(("127.0.0.1", self.port), timeout=30)
         s.sendall((f"POST /v1/restore{query} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
                    f"Content-Length: {len(self.body)}\r\n\r\n").encode() + self.body[:10])
         self.addCleanup(s.close)
         return s
 
-    def finish(self, s: "socket.socket") -> bytes:
-        s.sendall(self.body[10:])
-        chunks = []
-        while True:
-            chunk = s.recv(65536)
-            if not chunk:
-                return b"".join(chunks)
-            chunks.append(chunk)
+    def slots_taken(self, token_secret: str) -> int:
+        token_id = self.as_owner("select id from tokens where token_hash = %s",
+                                 (tokens.hash_secret(token_secret),))[0][0]
+        return len(self.server.app.limiter._seen.get(token_id, ()))
 
     def test_a_third_is_refused_at_once_while_two_are_held_and_document_calls_are_not(self):
         a, b, c = self.token(), self.token(), self.token()
-        held_a, held_b = self.hold(a), self.hold(b)
-        self.wait_in_flight(2)
+        gate = self.gate()
+        qa, qb = self.held_restore(a, "held-a"), self.held_restore(b, "held-b")
+        self.wait_for(lambda: self.in_flight() == 2, "two restores never held their places")
         for method, target, body in (("POST", "/v1/restore", self.body), ("POST", "/v1/restore?dry_run=1", self.body),
-                                     ("GET", "/v1/backup?path=games", None)):
-            with self.subTest(target=target):
+                                     ("POST", "/v1/restore", b"not json"), ("GET", "/v1/backup?path=games", None)):
+            with self.subTest(target=target, body=body):
                 status, headers, answer = self.call(method, target, token=c, body=body)
                 self.assertEqual((status, answer["error"], headers["retry-after"]), (503, "busy", "1"))
-        # Before its body is read: a refused restore whose body never comes is answered at once.
-        answer = raw_answer(self.port, (f"POST /v1/restore HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {c}"
-                                        "\r\nContent-Length: 1000000\r\n\r\n").encode())
-        self.assertTrue(answer.startswith(b"HTTP/1.0 503 "), answer[:40])
-        # The 503 took no write slot: the token's three writes a minute are all there.
+        # The place comes after 411 and 413, which need nothing read.
+        self.assertIn(b" 413 ", self.raw("POST", "/v1/restore", c, b"x" * (16 * 1024 * 1024 + 1))[:20])
+        data = (f"POST /v1/restore HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {c}\r\n\r\n").encode()
+        self.assertIn(b" 411 ", raw_answer(self.port, data)[:20])
+        # The three 503s gave back the slots step 5 took: the token's three writes a minute are all there.
+        self.assertEqual(self.slots_taken(c), 0)
         for name in ("p1", "p2", "p3"):
-            self.assertEqual(self.put("games/" + name, {}, token=c, create=True)[0], 201)
-        self.assertEqual(self.get("games/p1", token=c)[0], 200)
-        self.assertEqual(self.call("GET", "/v1/docs/games", token=c)[0], 200)
-        self.assertTrue(self.finish(held_a).startswith(b"HTTP/1.0 200 "))
-        self.assertEqual(self.call("GET", "/v1/backup?path=games", token=self.token())[0], 200)
-        held_b.close()
-        self.wait_in_flight(0)
+            self.assertEqual(self.put("notes/" + name, {}, token=c, create=True)[0], 201)
+        self.assertEqual(self.get("notes/p1", token=c)[0], 200)
+        self.assertEqual(self.call("GET", "/v1/docs/notes", token=c)[0], 200)
+        gate.rollback()
+        self.assertEqual((qa.get(timeout=30)[0], qb.get(timeout=30)[0]), (200, 200))
+        self.assertEqual(self.in_flight(), 0)
+        self.assertEqual(self.call("GET", "/v1/backup?path=games", token=c)[0], 200)
 
     def test_a_token_may_have_one_bulk_call_in_flight_admin_included(self):
-        a = self.token()
-        held = self.hold(a)
-        self.wait_in_flight(1)
-        for method, target, body in (("POST", "/v1/restore", self.body), ("GET", "/v1/backup?path=games", None)):
-            with self.subTest(target=target):
-                status, _, answer = self.call(method, target, token=a, body=body)
-                self.assertEqual((status, answer["error"]), (503, "busy"))
-        self.assertEqual(self.call("GET", "/v1/backup?path=games", token=self.token())[0], 200)  # the other place
-        self.assertTrue(self.finish(held).startswith(b"HTTP/1.0 200 "))
-        self.assertEqual(self.call("GET", "/v1/backup?path=games", token=a)[0], 200)
-        held = self.hold(self.admin)
-        self.wait_in_flight(1)
-        self.assertEqual(self.call("GET", "/v1/backup?path=games", token=self.admin)[0], 503)
-        self.assertTrue(self.finish(held).startswith(b"HTTP/1.0 200 "))
+        for who in ("writer", "admin"):
+            with self.subTest(who=who):
+                a = self.token() if who == "writer" else self.admin
+                gate = self.gate()
+                q = self.held_restore(a, "held-" + who)
+                self.wait_for(lambda: self.in_flight() == 1, "the restore never held its place")
+                for method, target, body in (("POST", "/v1/restore", self.body),
+                                             ("GET", "/v1/backup?path=games", None)):
+                    status, _, answer = self.call(method, target, token=a, body=body)
+                    self.assertEqual((status, answer["error"]), (503, "busy"))
+                self.assertEqual(self.call("GET", "/v1/backup?path=games", token=self.token())[0], 200)
+                gate.rollback()
+                self.assertIn(q.get(timeout=30)[0], (200,))
+                self.assertEqual(self.call("GET", "/v1/backup?path=games", token=a)[0], 200)
+                self.clock.now += 60
+
+    def test_bodies_that_arrive_slowly_hold_no_place(self):
+        # The reviewer's scenario: two tokens send restore headers and a few bytes and stall. They hold no place, so
+        # a third token's restore and an admin's backup are served meanwhile. Each paid its write slot at step 5.
+        dripping = [self.token(), self.token()]
+        sockets = [self.stall(t) for t in dripping]
+        self.wait_for(lambda: all(self.slots_taken(t) == 1 for t in dripping), "the stalled restores never passed "
+                      "step 5")
+        self.assertEqual(self.in_flight(), 0)
+        self.server.app.bulk.limit = 1          # one place: either stalled request holding one would refuse the next
+        self.assertEqual(self.restore(self.body, token=self.token())[0], 200)
+        self.assertEqual(self.call("GET", "/v1/backup?path=games", token=self.admin)[0], 200)
+        for s in sockets:
+            s.close()
+        self.assertEqual(self.in_flight(), 0)
 
     def test_the_place_is_given_back_on_every_way_out(self):
         # With one place, any place not given back would refuse every bulk call after it.
@@ -943,49 +977,39 @@ class BulkCallsTest(RestoreTestCase):
         self.created("games/edited", {"n": 1})
         file = lambda *docs: json.dumps(file_of(coll("games", *docs)))
         ways = {
-            "200": lambda t: self.restore(self.body, token=t),
-            "dry run": lambda t: self.restore(self.body, token=t, dry_run=1),
-            "409 stopped": lambda t: self.restore(file(doc("games/edited", {"n": 9})), token=t),
-            "400 file": lambda t: self.restore("not json", token=t),
-            "400 problems": lambda t: self.restore(file(doc("games/x", [])), token=t),
-            "403 step 7": lambda t: self.restore(json.dumps(file_of(coll("other", doc("other/x", {})))), token=t),
-            "backup 200": lambda t: self.call("GET", "/v1/backup?path=games", token=t)[::2],
-            "backup 404": lambda t: self.call("GET", "/v1/backup?path=games/never/x", token=t)[::2],
+            "200": (200, lambda t: self.restore(self.body, token=t)),
+            "dry run": (200, lambda t: self.restore(self.body, token=t, dry_run=1)),
+            "409 stopped": (409, lambda t: self.restore(file(doc("games/edited", {"n": 9})), token=t)),
+            "400 file": (400, lambda t: self.restore("not json", token=t)),
+            "400 problems": (400, lambda t: self.restore(file(doc("games/x", [])), token=t)),
+            "403 step 7": (403, lambda t: self.restore(json.dumps(file_of(coll("other", doc("other/x", {})))),
+                                                       token=t)),
+            "backup 200": (200, lambda t: self.call("GET", "/v1/backup?path=games", token=t)[::2]),
+            "backup 404": (404, lambda t: self.call("GET", "/v1/backup?path=games/never/x", token=t)[::2]),
         }
-        expected = {"200": 200, "dry run": 200, "409 stopped": 409, "400 file": 400, "400 problems": 400,
-                    "403 step 7": 403, "backup 200": 200, "backup 404": 404}
-        for name, way in ways.items():
+        for name, (status, way) in ways.items():
             with self.subTest(way=name):
                 self.clock.now += 60                 # the token's writes a minute stay out of the way
-                self.assertEqual(way(writer)[0], expected[name])
+                self.assertEqual(way(writer)[0], status)
                 self.assertEqual(self.in_flight(), 0)
-        # 429 at step 5, after the place was taken; and 429 for the documents, once the report is known.
-        _, spent = self.make_token(["write:games"])
-        for name in ("q1", "q2", "q3"):
-            self.put("games/" + name, {}, token=spent, create=True)
-        self.assertEqual(self.restore(self.body, token=spent)[0], 429)
-        self.assertEqual(self.in_flight(), 0)
+        # 429 for the documents, once the report is known (step 5's 429 comes before the place).
+        self.clock.now += 60
         _, three = self.make_token(["write:games"])
         status, answer = self.restore(file(*[doc(f"games/n{i}", {}) for i in range(4)]), token=three)
         self.assertEqual((status, answer["error"]), (429, "too_many_writes"))
         self.assertEqual(self.in_flight(), 0)
-        # 507.
+        # A client that goes away before its body has all come, and the request deadline: no place was taken.
         self.clock.now += 60
-        self.server.app.size.limit, self.server.app.size.every = 1, 0
-        self.assertEqual(self.restore(self.body, token=writer)[0], 507)
+        s = self.stall(writer)
+        self.wait_for(lambda: self.slots_taken(writer) == 1, "the stalled restore never passed step 5")
         self.assertEqual(self.in_flight(), 0)
-        self.server.app.size.limit = 2 ** 50
-        # A client that goes away before its body has all come.
-        held = self.hold(writer)
-        self.wait_in_flight(1)
-        held.close()
-        self.wait_in_flight(0)
-        # The request deadline.
+        s.close()
         self.server.request_deadline = 0.5
-        held = self.hold(writer)
-        answer = held.recv(65536)
+        self.clock.now += 60
+        s = self.stall(writer)
+        answer = s.recv(65536)
         self.assertTrue(answer.startswith(b"HTTP/1.0 408 "), answer[:40])
-        self.wait_in_flight(0)
+        self.assertEqual(self.in_flight(), 0)
         self.server.request_deadline = 600
         self.clock.now += 60
         self.assertEqual(self.restore(self.body, token=writer)[0], 200)

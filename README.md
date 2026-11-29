@@ -114,7 +114,7 @@ does a connection string with a password in it.
 | `max_document_bytes` | no | 262144 (256 KiB) | largest document, both as sent and as stored (design.md §2, §5); also the largest body of creating a collection |
 | `max_restore_bytes` | no | 16777216 (16 MiB) | largest restore file, and the largest backup and listing answer (design.md §5, §6) |
 | `max_restore_documents` | no | 10000 | most collection entries and documents together in one restore file, and in one backup, so that every backup can be restored (design.md §6) |
-| `max_bulk_requests` | no | 2 | backups and restores (dry runs included) in flight at once in an instance; a token may have one at a time; one more gets 503 `busy` at once (design.md §5) |
+| `max_bulk_requests` | no | 2 | backups and restores (dry runs included) in flight at once in an instance; a token may have one at a time; one more gets 503 `busy` once its body has arrived (design.md §5) |
 | `writes_per_minute` | no | 30 | writes a non-admin token may make in any 60 seconds, counted per instance in memory (§5) |
 | `max_database_bytes` | no | 1073741824 (1 GiB) | database size above which calls that add a row get 507, admin included; measured at most once a minute (§5) |
 | `pool_size` | no | 8 | database connections the service keeps open at most |
@@ -122,9 +122,10 @@ does a connection string with a password in it.
 
 A restore in flight costs up to about 30 MiB for a 16 MiB file, a hostile one included (it is refused as soon as a
 field or a body passes its bound); a backup or a listing holds its answer about twice over while it is built, up to
-about 32 MiB. `max_bulk_requests` bounds backups and restores together (about 65 MiB with the default 2); listings are
-bounded by `max_connections` (up to about 1 GiB with the default 32, if every slot lists a full collection with
-`expand=1`). Size these and `max_restore_bytes` with that in mind (design.md §8).
+about 32 MiB. `max_bulk_requests` bounds backups and restores together (about 65 MiB with the default 2). Listings,
+answers being sent and bodies still being received (each at most `max_restore_bytes`) are bounded by
+`max_connections` (up to about 1 GiB with the default 32 at worst). Size these and `max_restore_bytes` with that in
+mind (design.md §8).
 
 ## Running
 
@@ -256,12 +257,13 @@ What a client must handle:
   documents); creating a collection needs admin. Otherwise 403, the same whatever is stored.
 - **Limits.** A restore file is at most 16 MiB and 10,000 collection entries and documents together (413); a key or
   field outside the bodies is at most 4,096 bytes (400). At most two backups and restores run at once in an instance,
-  and one per token: one more gets 503 `busy` with `Retry-After` at once, so run them one after another. Each document
-  a restore writes counts toward the token's 30 writes a minute: the request takes one slot, and a restore writing n
-  documents takes n − 1 more before it writes, or is refused whole with 429. **A dry run can answer 200 where the real
-  restore then gets 429**, because a dry run takes only its one slot and checks no further. A backup over 16 MiB or
-  10,000 collections and documents is 413: back up fewer paths at a time. Admin tokens are exempt from the write limit;
-  a restore gets 507 when the database is full, a dry run does not.
+  and one per token: one more gets 503 `busy` with `Retry-After` once its body has arrived, so run them one after
+  another and retry a `busy` after a short wait. Each document a restore writes counts toward the token's 30 writes a
+  minute: the request takes one slot, and a restore writing n documents takes n − 1 more before it writes, or is
+  refused whole with 429. **A dry run can answer 200 where the real restore then gets 429**, because a dry run takes
+  only its one slot and checks no further. A backup over 16 MiB or 10,000 collections and documents is 413: back up
+  fewer paths at a time. Admin tokens are exempt from the write limit; a restore gets 507 when the database is full, a
+  dry run does not.
 
 ## Using it: tokens
 

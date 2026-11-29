@@ -6,9 +6,10 @@ The checks run in the order of design.md §5, so an answer never tells a caller 
 3. the token (401), and whether this instance serves it (403 `admin_not_served`, §8);
 4. the scope, from the address (403 `forbidden`); for the token calls, `admin` or any `mint:` scope; for a backup,
    `read` on every path of its query (and `admin` for history); for a restore, `admin` or any `write:` scope;
-5. the limits (411, 413; 503 `busy` for a bulk call past `max_bulk_requests`; 429, 507);
-6. the body's syntax and the conditional headers (400; 413 for a document whose numbers, written out in full, pass
-   the limit);
+5. the limits (411, 413, 429, 507);
+6. for a backup or a restore, once the body has arrived and before it is parsed, a place among the bulk calls in
+   flight (503 `busy` past `max_bulk_requests`, or a second from one token); then the body's syntax and the
+   conditional headers (400; 413 for a document whose numbers, written out in full, pass the limit);
 7. the scope from the body: for a mint, every scope asked for; for a restore, `write` on every document of the file
    (403 `forbidden`);
 8. whether the collection exists and is not dropped, and for a read or a delete whether the document does (404);
@@ -73,6 +74,7 @@ class Trace:
     label: Optional[str] = None
     refused: Optional[str] = None  # why a token or a write was refused
     bulk: Optional[str] = None     # the token whose bulk call holds a place in BulkGuard until its answer is ready
+    slot: Optional[float] = None   # when the request's write slot was counted (to give it back on a 503)
 
 
 @dataclass(frozen=True)
@@ -407,9 +409,9 @@ class App:
         """§5's limits, in their order: 411 for a body without Content-Length (or sent with Transfer-Encoding), 413
         for one larger than the document limit, or for a restore the restore file limit (judged from
         Content-Length, before anything is read), 429 for a token past its writes a minute, 507 when the database
-        is larger than its limit. A backup or a restore (a dry run too) takes a place among the bulk calls in flight
-        after 411 and 413, or gets 503 `busy`; it is given back once the answer is ready (`release`). A
-        restore takes one slot here, a dry run included; the documents it would write
+        is larger than its limit. A restore takes one slot here, a dry run included, before its body is read, as
+        every write request does, so a token that sends bodies slowly pays for each attempt; the documents it would
+        write
         take theirs once it knows them (`restore`). A dry run adds no row, so it is not refused with 507. Returns
         the body's length (0 for a route without a body)."""
         length = 0
@@ -426,20 +428,14 @@ class App:
                 raise ApiError(413, "too_large", f"a restore file is at most {self.settings.max_restore_bytes} bytes")
             if not route.restore_file and length > self.settings.max_document_bytes:
                 raise ApiError(413, "too_large", f"a document is at most {self.settings.max_document_bytes} bytes")
-        if route.bulk:
-            # Before the body is read, and before a write slot is taken (a refusal here takes none).
-            assert token is not None
-            if not self.bulk.enter(token.id):
-                trace.refused = "bulk calls in flight"
-                raise ApiError(503, "busy", "the instance is serving as many backups and restores as it may, or this "
-                               "token already has one in flight; try again", headers={"Retry-After": "1"})
-            trace.bulk = token.id
         if route.adds_row:
             assert token is not None
             dry_run = route.handler == "restore" and query.get("dry_run") == "1"
             full = not dry_run and self.size.over()
             exempt = not route.counts or scopes.is_admin(token.scopes)
-            wait = None if exempt else self.limiter.take(token.id, record=not full)
+            stamps: List[float] = []
+            wait = None if exempt else self.limiter.take(token.id, record=not full, stamps=stamps)
+            trace.slot = stamps[0] if stamps else None
             if wait is not None:
                 trace.refused = "write limit"
                 raise ApiError(429, "too_many_writes",
@@ -456,8 +452,11 @@ class App:
     def parse(self, route: Route, req: Request, path: str, query: Dict[str, str], token: Optional[tokens.Token],
               length: int, trace: Optional[Trace] = None) -> Call:
         body: Any = None
+        raw = req.read_body(length) if route.body else b""
+        if route.bulk:
+            assert token is not None and trace is not None
+            self.enter_bulk(token, trace)
         if route.body:
-            raw = req.read_body(length)
             if route.restore_file:
                 return Call(req, path, query, token, self.restore_file(raw), None, trace)
             try:
@@ -475,6 +474,21 @@ class App:
         if route.handler in ("put_document", "delete_document"):
             condition = self.condition(req, delete=route.handler == "delete_document")
         return Call(req, path, query, token, body, condition, trace)
+
+    def enter_bulk(self, token: tokens.Token, trace: Trace) -> None:
+        """A place among the bulk calls in flight (§5), taken once the body has arrived and before it is parsed: a
+        body that arrives slowly, or never, holds no place, so slow senders cannot keep others from backing up and
+        restoring. 503 `busy` past `max_bulk_requests`, or for a token that already has one in flight; that refusal
+        gives back the write slot step 5 took, so a 503 takes none. The place is given back when the answer is
+        ready (`release`)."""
+        if not self.bulk.enter(token.id):
+            if trace.slot is not None:
+                self.limiter.give_back(token.id, trace.slot)
+                trace.slot = None
+            trace.refused = "bulk calls in flight"
+            raise ApiError(503, "busy", "the instance is serving as many backups and restores as it may, or this "
+                           "token already has one in flight; try again in a moment", headers={"Retry-After": "1"})
+        trace.bulk = token.id
 
     def restore_file(self, raw: bytes) -> backupfile.RestoreFile:
         """The restore file (§6): 400 when it is not one a restore takes; when documents in it break the rules of

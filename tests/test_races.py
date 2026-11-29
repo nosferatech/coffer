@@ -324,6 +324,17 @@ class TokenRaceTest(RaceTestCase):
             self.assertEqual(status, 201)
             self.assertEqual(self.call("GET", "/v1/whoami", token=body["token"])[0], 200)
 
+    def test_every_minter_the_chain_depends_on_is_locked(self):
+        # A chain of rows the API never writes (a mint token minted by a mint token), as a test or an operator's SQL
+        # could leave it: the token depends on both minters (§3), so a held revocation of the upper one is waited
+        # for too.
+        sub_id, sub = self.make_token(["write:games", "mint:games"], minted_by=self.org_id)
+        held = self.held_revocation(self.org_id)
+        q = self.in_thread(lambda: self.mint(sub))
+        self.wait_for_waiters(1)
+        held.commit()
+        self.assertEqual(self.result(q)[0], 401)
+
     def test_a_token_minted_first_stops_the_moment_its_mint_minters_revocation_commits(self):
         status, _, minted = self.mint(self.org)
         self.assertEqual(status, 201)
@@ -423,11 +434,15 @@ class TokenLockTimeoutTest(RaceTestCase):
         self.addCleanup(patcher.stop)
 
     def test_a_mint_held_past_the_statement_limit_answers_503_and_frees_its_connection(self):
+        with self.server.app.pool.connection() as conn:
+            self.assertEqual(conn.execute("show statement_timeout").fetchone()[0], "1s")
         held = self.held()
         held.execute("select 1 from tokens where id = %s for update", (self.admin_id,))
+        started = time.monotonic()
         status, headers, body = self.call("POST", "/v1/tokens", token=self.admin,
                                           body={"label": "x", "scopes": ["read:games"]})
         self.assertEqual((status, body["error"]), (503, "unavailable"))
+        self.assertLess(time.monotonic() - started, 8)        # the 1 s limit, not the default 10 s
         held.rollback()
         self.assertEqual(self.as_owner("select count(*) from tokens"), [(1,)])
         self.assertEqual(self.cluster.sql(self.dbname, "select count(*) from pg_stat_activity where "

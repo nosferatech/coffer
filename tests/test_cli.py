@@ -7,6 +7,7 @@ import os
 import re
 import tempfile
 import unittest
+from datetime import datetime, timezone
 
 from cli_support import (Recorder, FakeServer, SilentServer, ToolRunner, fake_token, json_answer,
                          self_signed_cert)
@@ -111,6 +112,14 @@ class TokensTest(CliTestCase):
         asked = re.search(r"asking for the expiry (\S+Z) \(7d from now, in UTC\)", ran.err).group(1)
         self.assertIn(f"expires: {asked}", ran.err)
         self.assertNotIn("note:", ran.err)
+
+    def test_a_relative_expiry_is_counted_in_utc_whatever_the_local_zone(self):
+        ran = self.tool.run("tokens", "mint", "--label", "Zone", "--scope", "read:games", "--expires", "7d",
+                            env={"TZ": "Pacific/Chatham"}, minted=True)
+        self.assertEqual(ran.code, 0, ran)
+        asked = re.search(r"asking for the expiry (\S+Z)", ran.err).group(1)
+        moment = datetime.strptime(asked, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        self.assertLess(abs((moment - datetime.now(timezone.utc) - 7 * DAY).total_seconds()), 300)
 
     def test_a_shortened_expiry_is_said(self):
         _, short_admin = self.make_token(["admin"], "Short", expires_in=10 * DAY)
@@ -359,7 +368,7 @@ class RateLimitTest(CliTestCase):
         self.as_token(writer, "put", "games/sheets/b", doc, "--create")
         ran = self.as_token(writer, "put", "games/sheets/c", doc, "--create", expect=EXIT["rate_limited"])
         self.assertIn("429 too_many_writes", ran.err)
-        self.assertRegex(ran.err, r"try again in \d+ s")
+        self.assertRegex(ran.err, r"\n  the server asks to wait \d+ s before the next write \(Retry-After\)\n")
 
 
 class PublicInstanceTest(CliTestCase):
@@ -429,11 +438,11 @@ class TerminalSafetyTest(CliTestCase):
 
     def test_a_documents_control_characters_are_escaped_and_survive_a_round_trip(self):
         self.create("games/sheets")
-        body = {"t": "a\u001b[2Jb\u009b31mc‮d e\u0007f​g", "nl": "line\nfake: line"}
+        body = {"t": "a\u001b[2Jb\u009b31mc\u202ed\u2028e\u0007f\u200bg", "nl": "line\nfake: line"}
         self.created("games/sheets/esc", body)
         for args in (["get", "games/sheets/esc"], ["get", "games/sheets/esc", "--json"]):
             ran = self.coffer(*args)
-            for ch in "\u001b\u009b‮ \u0007​":
+            for ch in "\u001b\u009b\u202e\u2028\u0007\u200b":
                 self.assertNotIn(ch, ran.out)
             self.assertNotIn("\nfake: line", ran.out)
             self.assertIn("\\u001b[2J", ran.out)
@@ -443,7 +452,7 @@ class TerminalSafetyTest(CliTestCase):
         self.assertEqual(self.get("games/sheets/esc")[2]["body"], body)
 
     def test_labels_and_messages_from_a_hostile_server(self):
-        evil = "Operator\u001b[2J\nid: 0000000000000000‮\u009b"
+        evil = "Operator\u001b[2J\nid: 0000000000000000\u202e\u009b"
         entries = [{"id": "0123456789abcdef", "label": evil, "scopes": ["read:x\u001b]0;title\u0007"],
                     "minted_by": None, "created_at": "2026-11-28T10:00:00Z", "expires": None, "revoked_at": None,
                     "active": True}]
@@ -460,7 +469,7 @@ class TerminalSafetyTest(CliTestCase):
                 self.coffer("tokens", "ls", "--json", env=env),
                 self.coffer("get", "a/b", env=env, expect=EXIT["bad_request"])]
         for ran in runs:
-            for ch in "\u001b\u009b‮\u0007":
+            for ch in "\u001b\u009b\u202e\u0007":
                 self.assertNotIn(ch, ran.out + ran.err)
             self.assertNotIn("\nid: 0000000000000000", ran.out)
             self.assertNotIn("\nfake line", ran.err)
@@ -496,6 +505,12 @@ class TransportTest(CliTestCase):
                                                   expect=EXIT["bad_answer"]).err)
         server = FakeServer(self, lambda req: json_answer(503, {"error": "busy", "message": "m"}, {"Retry-After": "1"}))
         self.coffer("whoami", env=self.env(server.port), expect=19)
+
+    def test_an_answer_too_large_is_refused(self):
+        huge = b"{" + b" " * (64 * 1024 * 1024) + b"}"
+        server = FakeServer(self, lambda req: (200, {"Content-Type": "application/json"}, huge))
+        ran = self.coffer("whoami", env=self.env(server.port), expect=EXIT["bad_answer"])
+        self.assertIn("larger than", ran.err)
 
     def test_a_slow_answer_hits_the_timeout(self):
         server = SilentServer(self)
@@ -533,6 +548,89 @@ class TransportTest(CliTestCase):
         self.assertEqual([r for r in server.requests if r[1] == "/v1/whoami"], [server.requests[0]])
 
 
+class NoRetryTest(CliTestCase):
+    """§9 (care point 3): put --force and restore-version name the version they read, and a write that lands in
+    between fails with 412 and is not retried. The stand-in server plays the store with a write landing between
+    the tool's read and its write."""
+
+    V1 = {"path": "g/s/d", "version": 1, "etag": "1-aaaaaaaa", "written_at": "2026-11-28T10:00:00Z",
+          "writer": "Me", "writer_id": None}
+    V2 = {"path": "g/s/d", "version": 2, "etag": "2-bbbbbbbb", "written_at": "2026-11-28T10:00:01Z",
+          "writer": "Someone else", "writer_id": "0123456789abcdef"}
+
+    def store(self):
+        def answer(req):
+            if req.path.startswith("/v1/history/"):
+                return json_answer(200, {"path": "g/s/d", "versions": [self.V1], "next": None})
+            if req.command == "GET" and "version=" in req.path:
+                return json_answer(200, dict(self.V1, body={"old": 1}))
+            if req.command == "PUT":       # the other writer's version 2 landed after the tool's read
+                return json_answer(412, {"error": "version_conflict", "message": "m", "current": self.V2})
+            return json_answer(404, {"error": "not_found", "message": "m"})
+        server = FakeServer(self, answer)
+        return server, {"COFFER_URL": f"http://127.0.0.1:{server.port}", "COFFER_TOKEN": self.admin}
+
+    def puts(self, server):
+        return [r for r in server.requests if r[0] == "PUT"]
+
+    def test_put_force_fails_with_the_conflict_and_does_not_retry(self):
+        server, env = self.store()
+        ran = self.coffer("put", "g/s/d", self.write_file("d.json", "{}"), "--force", env=env,
+                          expect=EXIT["version_conflict"])
+        self.assertIn("writer: Someone else", ran.err)
+        puts = self.puts(server)
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0][2].get("If-Match"), '"1-aaaaaaaa"')
+        self.assertNotIn("If-None-Match", puts[0][2])
+
+    def test_restore_version_fails_with_the_conflict_and_does_not_retry(self):
+        self.V1 = dict(self.V1, version=3, etag="3-cccccccc")
+        server, env = self.store()
+        ran = self.coffer("restore-version", "g/s/d", "1", env=env, expect=EXIT["version_conflict"])
+        self.assertIn("etag: 2-bbbbbbbb", ran.err)
+        puts = self.puts(server)
+        self.assertEqual(len(puts), 1)
+        self.assertEqual(puts[0][2].get("If-Match"), '"3-cccccccc"')
+        self.assertEqual(puts[0][3], b'{"old":1}')
+
+
+class PagingTest(CliTestCase):
+    """§9: history and tokens ls follow the pages to the end, or stop at --limit (the service's pages hold up to
+    1000, so a stand-in server with small pages shows the following)."""
+
+    def store(self):
+        entries = [{"id": "%016x" % i, "label": f"T{i}", "scopes": ["read:g"], "minted_by": None,
+                    "created_at": "2026-11-28T10:00:00Z", "expires": None, "revoked_at": None, "active": True}
+                   for i in range(7)]
+
+        def answer(req):
+            from urllib.parse import parse_qs, urlsplit
+            q = parse_qs(urlsplit(req.path).query)
+            start = int(q["before"][0], 16) + 1 if "before" in q else 0
+            size = min(2, int(q["limit"][0]))
+            page = entries[start:start + size]
+            following = page[-1]["id"] if start + size < len(entries) else None
+            return json_answer(200, {"tokens": page, "next": following})
+        server = FakeServer(self, answer)
+        return server, {"COFFER_URL": f"http://127.0.0.1:{server.port}", "COFFER_TOKEN": self.admin}
+
+    def test_followed_to_the_end(self):
+        server, env = self.store()
+        rows = self.coffer("tokens", "ls", env=env).out.splitlines()
+        self.assertEqual([r.split()[0] for r in rows[1:]], ["%016x" % i for i in range(7)])
+        self.assertEqual(len(server.requests), 4)
+        data = json.loads(self.coffer("tokens", "ls", "--json", env=env).out)
+        self.assertEqual(len(data["tokens"]), 7)
+        self.assertIsNone(data["next"])
+
+    def test_stopped_at_the_limit(self):
+        server, env = self.store()
+        data = json.loads(self.coffer("tokens", "ls", "--json", "--limit", "3", env=env).out)
+        self.assertEqual([t["id"] for t in data["tokens"]], ["%016x" % i for i in range(3)])
+        self.assertEqual(data["next"], "%016x" % 2)
+        self.assertIn("limit=1", server.requests[-1][1])
+
+
 class TokenNeverShownTest(CliTestCase):
     """§9 (care point 1): the token appears in no output, whatever the server sends back and whatever fails. Every
     run of every test here is scanned by ToolRunner; these are the paths built to tempt it."""
@@ -555,10 +653,10 @@ class TokenNeverShownTest(CliTestCase):
         commands = [["whoami"], ["whoami", "--json"], ["get", "a/b"], ["get", "a/b", "--json"],
                     ["put", "a/b", doc, "--force"], ["tokens", "ls"], ["collections", "create", "a"]]
         for args in commands:
-            ran = self.tool.run(*args, env=env)
+            ran = self.tool.run(*args, env=env, echoed=True)
             self.assertNotEqual(ran.code, 1, ran)
             self.assertIn("[token]", ran.out + ran.err, args)
-        mint = self.tool.run("tokens", "mint", "--label", "x", "--scope", "read:a", env=env)
+        mint = self.tool.run("tokens", "mint", "--label", "x", "--scope", "read:a", env=env, echoed=True)
         self.assertEqual(mint.code, EXIT["bad_answer"], mint)      # the "new" secret is the token in use
 
     def test_every_failure_path_with_a_real_token(self):

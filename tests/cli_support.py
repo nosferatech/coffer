@@ -86,9 +86,10 @@ class ToolRunner:
             self.secrets.append(secret)
 
     def run(self, *args: str, env: Optional[Dict[str, str]] = None, stdin: bytes = b"",
-            minted: bool = False) -> Ran:
+            minted: bool = False, echoed: bool = False) -> Ran:
         """Run `coffer ARGS`. With `minted`, standard output must be exactly one newly minted token and a line end,
-        which is then hidden like the others."""
+        which is then hidden like the others. Unless `echoed` (a server that sends the token back), the output must
+        not hold "[token]" either: the tool's filter replaced nothing, so the tool itself never tried to print it."""
         environ = clean_environ(HOME=self.home)
         environ.update(env or {})
         for key in ("COFFER_TOKEN",):
@@ -100,6 +101,8 @@ class ToolRunner:
         everything = done.stdout + done.stderr
         for secret in self.secrets:
             self.test.assertNotIn(secret.encode(), everything, f"a secret appeared in the output of {args}")
+        if not echoed:
+            self.test.assertNotIn(b"[token]", everything, f"the tool tried to print a token in {args}")
         if minted:
             secret = ran.out[:-1]
             self.test.assertRegex(ran.out, r"\Acoffer_[A-Za-z0-9_-]{43}\n\Z", f"stdout of a mint: {ran!r}")
@@ -178,6 +181,7 @@ class FakeServer:
         if tls is not None:
             import ssl
             ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
             ctx.load_cert_chain(*tls)
             self.httpd.socket = ctx.wrap_socket(self.httpd.socket, server_side=True)
         self.port = self.httpd.server_address[1]

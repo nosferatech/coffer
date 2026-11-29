@@ -5,15 +5,18 @@ test knows (ToolRunner), so each test is also a test that the token never shows.
 import json
 import os
 import re
+import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timezone
 
-from cli_support import (Recorder, FakeServer, SilentServer, ToolRunner, fake_token, json_answer,
-                         self_signed_cert)
+from cli_support import (COFFER, FakeServer, Recorder, SilentServer, ToolRunner, clean_environ, fake_token,
+                         json_answer, self_signed_cert)
 from harness import DAY, DocsTestCase, free_port
 
-EXIT = {"usage": 2, "config": 3, "unreachable": 4, "bad_answer": 5, "bad_request": 10, "unauthorized": 11,
+EXIT = {"usage": 2, "config": 3, "unreachable": 4, "bad_answer": 5, "token_in_output": 6, "secret_not_shown": 7,
+        "bad_request": 10, "unauthorized": 11,
         "forbidden": 12, "not_found": 13, "version_conflict": 14, "collection_conflict": 15, "too_large": 16,
         "rate_limited": 17, "database_full": 18}
 
@@ -190,7 +193,9 @@ class DocumentsTest(CliTestCase):
         self.assertIn("deleted: true", self.coffer("get", "games/sheets/alice", "--version", "3", "--meta").out)
         history = self.coffer("history", "games/sheets/alice").out.splitlines()
         self.assertEqual([line.split()[0] for line in history[1:]], ["3", "2", "1"])
-        self.assertTrue(history[1].rstrip().endswith("deleted"))
+        self.assertEqual(history[0].split(), ["VERSION", "ETAG", "WRITTEN_AT", "DELETED", "WRITER_ID", "WRITER"])
+        self.assertIn("deleted", history[1].split())
+        self.assertTrue(history[1].endswith("Operator"))
 
     def test_put_from_standard_input_and_get_round_trip(self):
         self.coffer("put", "games/sheets/bob", "-", "--create", stdin=b'{"name": "Bob", "tags": ["a"]}')
@@ -207,7 +212,9 @@ class DocumentsTest(CliTestCase):
         self.assertEqual([r.split()[0] for r in rows[1:]], ["games/sheets/a"])
         rows = self.coffer("ls", "games/sheets", "--deleted").out.splitlines()
         self.assertEqual([r.split()[0] for r in rows[1:]], ["games/sheets/a", "games/sheets/b"])
-        self.assertTrue(rows[2].endswith("deleted"))
+        self.assertEqual(rows[0].split(), ["PATH", "VERSION", "ETAG", "WRITTEN_AT", "DELETED", "WRITER"])
+        self.assertIn("deleted", rows[2].split())
+        self.assertTrue(rows[2].endswith("Operator"))
         data = json.loads(self.coffer("ls", "games/sheets", "--json").out)
         self.assertEqual(data["collection"], "games/sheets")
         self.coffer("ls", "games/sheets/a", expect=EXIT["usage"])
@@ -497,7 +504,7 @@ class TransportTest(CliTestCase):
         for body in (b"<html>hello</html>", b"", b"[1, 2]", b"\xff\xfe"):
             server = FakeServer(self, lambda req, b=body: (200, {"Content-Type": "text/html"}, b))
             ran = self.coffer("whoami", env=self.env(server.port), expect=EXIT["bad_answer"])
-            self.assertIn("is not a JSON object", ran.err)
+            self.assertIn("is not one JSON object", ran.err)
 
     def test_an_unexpected_status_and_a_server_error(self):
         server = FakeServer(self, lambda req: json_answer(500, {"error": "internal", "message": "the service failed"}))
@@ -531,7 +538,7 @@ class TransportTest(CliTestCase):
         self.assertIn("label: Operator", self.coffer("whoami", env=env).out)
         self.assertEqual(proxy.connections, 0)
 
-    def test_tls_certificates_are_verified_and_ca_file_adds_an_authority(self):
+    def test_tls_certificates_are_verified_and_ca_file_is_the_only_authority(self):
         folder = tempfile.mkdtemp(dir=self.tool.home)
         cert, key = self_signed_cert(folder, "localhost")
         server = FakeServer(self, lambda req: json_answer(200, {"id": "0123456789abcdef", "label": "TLS",
@@ -546,6 +553,12 @@ class TransportTest(CliTestCase):
                                         "ca_file": cert}}, default="tls")
         self.assertIn("not trusted", self.coffer("whoami", expect=EXIT["unreachable"]).err)
         self.assertEqual([r for r in server.requests if r[1] == "/v1/whoami"], [server.requests[0]])
+        # A trust planted through the environment is not taken.
+        for planted in ({"SSL_CERT_FILE": cert}, {"SSL_CERT_DIR": folder}):
+            ran = self.coffer("whoami", env=dict(planted, COFFER_URL=url, COFFER_TOKEN=self.admin),
+                              expect=EXIT["unreachable"])
+            self.assertIn("not trusted", ran.err)
+        self.assertEqual(len([r for r in server.requests if r[1] == "/v1/whoami"]), 1)
 
 
 class NoRetryTest(CliTestCase):
@@ -631,6 +644,59 @@ class PagingTest(CliTestCase):
         self.assertIn("limit=1", server.requests[-1][1])
 
 
+class OutputRulesTest(CliTestCase):
+    """§9: standard output is exactly the server's value or nothing; a lost secret says to revoke its token."""
+
+    def test_a_document_holding_the_token_in_use_is_not_printed(self):
+        self.create("games/sheets")
+        self.created("games/sheets/leak", {"note": "someone pasted " + self.admin})
+        for args in (["get", "games/sheets/leak"], ["get", "games/sheets/leak", "--json"]):
+            ran = self.coffer(*args, expect=EXIT["token_in_output"])
+            self.assertEqual(ran.out, "")
+            self.assertIn("holds the token this tool is using", ran.err)
+            self.assertIn("revoke", ran.err)
+        self.assertIn("version: 1", self.coffer("get", "games/sheets/leak", "--meta").out)
+
+    def run_with_closed_stdout(self, *args):
+        read_end, write_end = os.pipe()
+        os.close(read_end)                     # whatever the tool writes to standard output fails with EPIPE
+        try:
+            env = clean_environ(HOME=self.tool.home)
+            done = subprocess.run([sys.executable, COFFER] + list(args), stdout=write_end, stderr=subprocess.PIPE,
+                                  env=env, timeout=60)
+        finally:
+            os.close(write_end)
+        self.assertNotIn(self.admin.encode(), done.stderr)
+        return done.returncode, done.stderr.decode()
+
+    def test_a_mint_whose_secret_cannot_be_written_says_to_revoke(self):
+        code, err = self.run_with_closed_stdout("tokens", "mint", "--label", "Lost", "--scope", "read:games")
+        self.assertEqual(code, EXIT["secret_not_shown"], err)
+        token_id = re.search(r"coffer tokens revoke ([0-9a-f]{16})", err).group(1)
+        self.assertNotRegex(err, r"coffer_[A-Za-z0-9_-]{43}")
+        listed = {t["id"]: t for t in json.loads(self.coffer("tokens", "ls", "--json").out)["tokens"]}
+        self.assertTrue(listed[token_id]["active"])           # the token exists: hence the advice
+        self.coffer("tokens", "revoke", token_id)
+
+    def test_a_closed_pipe_after_a_read_is_success(self):
+        self.create("games/sheets")
+        self.created("games/sheets/a", {"x": 1})
+        code, err = self.run_with_closed_stdout("get", "games/sheets/a")
+        self.assertEqual(code, 0, err)
+        self.assertNotIn("Traceback", err)
+
+    def test_the_same_expiry_written_another_way_is_not_called_shorter(self):
+        ran = self.tool.run("tokens", "mint", "--label", "Same", "--scope", "read:games", "--expires",
+                            "2030-01-01T01:00:00+01:00", minted=True)
+        self.assertEqual(ran.code, 0, ran)
+        self.assertIn("expires: 2030-01-01T00:00:00Z", ran.err)
+        self.assertNotIn("note:", ran.err)
+
+    def test_options_between_group_and_action(self):
+        self.assertIn('"collections"', self.coffer("collections", "--json", "ls").out)
+        self.coffer("--server", "local", "whoami", "--server", "local", expect=EXIT["usage"])
+
+
 class TokenNeverShownTest(CliTestCase):
     """§9 (care point 1): the token appears in no output, whatever the server sends back and whatever fails. Every
     run of every test here is scanned by ToolRunner; these are the paths built to tempt it."""
@@ -655,7 +721,10 @@ class TokenNeverShownTest(CliTestCase):
         for args in commands:
             ran = self.tool.run(*args, env=env, echoed=True)
             self.assertNotEqual(ran.code, 1, ran)
-            self.assertIn("[token]", ran.out + ran.err, args)
+            if ran.code == EXIT["token_in_output"]:          # an answer that would go to stdout: none of it
+                self.assertEqual(ran.out, "", args)
+            else:
+                self.assertIn("[token]", ran.err, args)
         mint = self.tool.run("tokens", "mint", "--label", "x", "--scope", "read:a", env=env, echoed=True)
         self.assertEqual(mint.code, EXIT["bad_answer"], mint)      # the "new" secret is the token in use
 

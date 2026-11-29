@@ -70,12 +70,14 @@ class ToolRunner:
 
     def write_config(self, servers: Dict[str, Dict[str, Any]], default: Optional[str] = None,
                      mode: int = 0o600, raw: Optional[str] = None) -> str:
-        os.makedirs(os.path.dirname(self.config_file), exist_ok=True)
+        os.makedirs(os.path.dirname(self.config_file), mode=0o700, exist_ok=True)
         text = raw if raw is not None else json.dumps(
             dict({"servers": servers}, **({"default": default} if default is not None else {})))
-        with open(self.config_file, "w") as f:
+        # Made with its final mode before anything is written into it, as the README advises.
+        fd = os.open(self.config_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w") as f:
             f.write(text)
-        os.chmod(self.config_file, mode)
         for server in servers.values():
             if isinstance(server.get("token"), str):
                 self.hide(server["token"])
@@ -90,7 +92,9 @@ class ToolRunner:
         """Run `coffer ARGS`. With `minted`, standard output must be exactly one newly minted token and a line end,
         which is then hidden like the others. Unless `echoed` (a server that sends the token back), the output must
         not hold "[token]" either: the tool's filter replaced nothing, so the tool itself never tried to print it."""
-        environ = clean_environ(HOME=self.home)
+        keylog = os.path.join(self.home, "tls-keys.log")
+        # Every run is asked to log TLS session keys (ssl.create_default_context would): the tool must not.
+        environ = clean_environ(HOME=self.home, SSLKEYLOGFILE=keylog)
         environ.update(env or {})
         for key in ("COFFER_TOKEN",):
             if environ.get(key):
@@ -98,6 +102,7 @@ class ToolRunner:
         done = subprocess.run([sys.executable, COFFER] + list(args), input=stdin, capture_output=True,
                               env=environ, cwd=self.home, timeout=WAIT)
         ran = Ran(done.returncode, done.stdout, done.stderr)
+        self.test.assertFalse(os.path.exists(keylog), f"the tool wrote a TLS key log in {args}")
         everything = done.stdout + done.stderr
         for secret in self.secrets:
             self.test.assertNotIn(secret.encode(), everything, f"a secret appeared in the output of {args}")

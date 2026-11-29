@@ -5,11 +5,14 @@ One file, the Python standard library only (Python 3.9 or later): install it by 
 
 What it promises, each written into design.md section 9:
 - The token is read from ~/.config/coffer/config or from the pair COFFER_URL and COFFER_TOKEN, never from the
-  command line, and it is never printed, logged or written anywhere. Every byte the tool writes passes a filter that
-  replaces the token in use with "[token]". An unexpected exception prints its type and the line of this file where
-  it was raised, never its message and never a traceback.
-- The token is sent only to the configured address: no redirect is followed, TLS certificates are always verified,
-  no proxy is used, and plain http is refused except for loopback or a profile that says "plain_http": true.
+  command line, and it is never printed, logged or written anywhere. Standard output is either exactly what the
+  server answered or nothing: an answer that holds the token in use is not printed. Standard error replaces the token
+  in use, and anything else of a token's form, with "[token]". An unexpected exception prints its type and the line
+  of this file where it was raised, never its message and never a traceback.
+- The token is sent only to the configured address: no redirect is followed, TLS certificates and host names are
+  always verified against authorities that no environment variable can change, no proxy is used, and plain http is
+  refused except for loopback or a profile that says "plain_http": true.
+- Every request ends within its timeout, whatever blocks: name lookup, connecting, the TLS handshake or the answer.
 - A write always names the version it is based on. Neither `put --force` nor `restore-version` retries a 412.
 - A document's numbers are kept as their source text, so no digit is lost on the way in or out.
 - Text from the server is printed through one escaping function, so it cannot move the cursor, clear the screen or
@@ -28,27 +31,33 @@ import ssl
 import stat
 import sys
 import threading
+import time
 import traceback
 import unicodedata
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import quote, urlencode, urlsplit
 
 VERSION = "1"
 DEFAULT_TIMEOUT = 30.0            # seconds for a whole request and its answer: the service's own request deadline
 MAX_ANSWER = 64 * 1024 * 1024     # bytes of an answer read at most (the service's largest is 16 MiB, design.md §5)
+MAX_FILE = 64 * 1024 * 1024       # bytes of a document file read at most: the service's largest document setting
+MAX_DEPTH = 128                   # nesting of an answer at most (a document nests at most 100 deep, design.md §2)
 PAGE = 1000                       # the largest page of history or tokens the service gives (design.md §5)
+MAX_ENTRIES = 100000              # entries of a paged list followed without --limit at most
 MAX_NUMBER = 2 ** 31 - 1          # the largest version number, and the largest limit
 
 # -- exit codes (design.md §9; the README's table is checked against this one by a test) ----------------------------
 
 EXIT_CODES: List[Tuple[int, str, str]] = [
-    (0, "ok", "success"),
+    (0, "ok", "success (also when standard output closes early, as in coffer history | head)"),
     (1, "bug", "the tool itself failed (a bug: please report the type and line it prints)"),
     (2, "usage", "a usage error: the arguments, or a path, scope or file checked before sending"),
     (3, "config", "a configuration error: no or bad configuration, a file others can read, a refused address"),
-    (4, "unreachable", "could not reach the server: connection, name lookup, TLS, or no answer in time"),
-    (5, "bad_answer", "the answer is not usable: a redirect, not JSON, or an unexpected status (500 included)"),
+    (4, "unreachable", "could not reach the server: name lookup, connection, TLS, or no whole answer in time"),
+    (5, "bad_answer", "the answer is not usable: a redirect, not JSON, malformed, or an unexpected status"),
+    (6, "token_in_output", "the answer holds the token in use, so nothing was printed (revoke a stored token)"),
+    (7, "secret_not_shown", "a token was minted but its secret could not be written: revoke it (id on stderr)"),
     (10, "bad_request", "the server refused the request as malformed (400, 411, 428)"),
     (11, "unauthorized", "the token is missing, unknown, revoked or expired (401)"),
     (12, "forbidden", "the token may not do this, or the instance does not serve admin (403)"),
@@ -59,6 +68,7 @@ EXIT_CODES: List[Tuple[int, str, str]] = [
     (17, "rate_limited", "too many writes; the message says how many seconds to wait (429)"),
     (18, "database_full", "the database is full until an admin makes room (507)"),
     (19, "unavailable", "the service is busy or its database unavailable; try again (503, 408)"),
+    (130, "interrupted", "interrupted (Ctrl-C)"),
 ]
 EXIT = {name: code for code, name, _ in EXIT_CODES}
 STATUS_EXIT = {400: "bad_request", 411: "bad_request", 428: "bad_request", 401: "unauthorized", 403: "forbidden",
@@ -73,11 +83,14 @@ with --server NAME, else the file's "default"), or from the environment pair
 COFFER_URL and COFFER_TOKEN. There is no option to give a token on the command
 line: arguments are visible to other users in the process list and stay in the
 shell's history. Admin commands go to the admin instance: use --server.
+
+The options --server, --json and --timeout may come before the command, after
+it, or between "collections" or "tokens" and its action.
 """
 
 
 def exit_code_help() -> str:
-    return "exit codes:\n" + "\n".join(f"  {code:>2}  {text}" for code, _, text in EXIT_CODES)
+    return "exit codes:\n" + "\n".join(f"  {code:>3}  {text}" for code, _, text in EXIT_CODES)
 
 
 class Fail(Exception):
@@ -88,21 +101,38 @@ class Fail(Exception):
         self.code, self.message, self.lines = EXIT[code], message, list(lines)
 
 
+def bad_answer(what: str) -> Fail:
+    return Fail("bad_answer", f"the server's answer is not usable: {what}")
+
+
 # -- safe text and JSON ----------------------------------------------------------------------------------------------
 
 _SIMPLE_ESCAPES = {'"': '\\"', "\\": "\\\\", "\n": "\\n", "\r": "\\r", "\t": "\\t", "\b": "\\b", "\f": "\\f"}
 # Characters that JSON itself must escape, and lone surrogates (which UTF-8 cannot carry).
-_MUST = re.compile('["\\\\\x00-\x1f\ud800-\udfff]')
-# Characters escaped in everything shown to a person: the above, DEL and the C1 controls (U+009B starts an escape
-# sequence on some terminals), and every non-ASCII character, which the slower check below then judges.
-_SHOWN = re.compile('["\\\\\x00-\x1f\x7f-\uffff]|[\U00010000-\U0010ffff]')
+_MUST = re.compile('["\\\\\x00-\x1f\U0000d800-\U0000dfff]')
+# Characters escaped in everything shown to a person: the above, and every character from DEL on, which `_unsafe`
+# then judges.
+_SHOWN = re.compile('["\\\\\x00-\x1f\x7f-\U0000ffff]|[\U00010000-\U0010ffff]')
+# Unicode's default-ignorable code points (DerivedCoreProperties.txt): characters that render as nothing, such as
+# variation selectors, the Hangul fillers and the combining grapheme joiner. The Braille blank, which renders as an
+# empty cell, is added.
+_INVISIBLE = ((0x00AD, 0x00AD), (0x034F, 0x034F), (0x061C, 0x061C), (0x115F, 0x1160), (0x17B4, 0x17B5),
+              (0x180B, 0x180F), (0x200B, 0x200F), (0x202A, 0x202E), (0x2060, 0x206F), (0x2800, 0x2800),
+              (0x3164, 0x3164), (0xFE00, 0xFE0F), (0xFEFF, 0xFEFF), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8),
+              (0x1BCA0, 0x1BCA3), (0x1D173, 0x1D17A), (0xE0000, 0xE0FFF))
+_UNSAFE_CATEGORIES = ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp", "Zs")
 
 
 def _unsafe(ch: str) -> bool:
-    """True for a character that can change how a terminal shows what follows, or hide or fake text: controls,
-    line and paragraph separators, format characters (bidirectional overrides, zero-width), private use,
-    unassigned code points and lone surrogates."""
-    return unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp")
+    """True for a character that can change how a terminal shows what follows, or hide or fake text: by category,
+    every control, format, surrogate, private-use and unassigned code point and every separator but the ASCII space;
+    and every default-ignorable code point (see _INVISIBLE), whatever its category."""
+    if ch == " ":
+        return False
+    if unicodedata.category(ch) in _UNSAFE_CATEGORIES:
+        return True
+    n = ord(ch)
+    return any(low <= n <= high for low, high in _INVISIBLE)
 
 
 def _escape_one(ch: str) -> str:
@@ -135,6 +165,8 @@ def clean(value: Any) -> str:
     backslash is doubled, so an escape the tool wrote cannot be confused with one the text spelled out."""
     if value is None:
         return "-"
+    if isinstance(value, (dict, list)):
+        value = dump(value, shown=True)
     return escape(str(value), shown=True, quote_marks=False)
 
 
@@ -146,9 +178,6 @@ class Number:
 
     def __init__(self, text: str):
         self.text = text
-
-    def __int__(self) -> int:
-        return int(self.text)
 
     def __str__(self) -> str:
         return self.text
@@ -172,11 +201,32 @@ def _no_constant(name: str) -> Any:
     raise ValueError(f"{name} is not JSON")
 
 
+def _unique(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    keys = [k for k, _ in pairs]
+    if len(set(keys)) != len(keys):
+        raise ValueError("a key is given twice")
+    return dict(pairs)
+
+
 def parse_json(text: str, keep_pairs: bool = False) -> Any:
-    """Parse JSON text with every number kept as a Number, NaN and Infinity refused, and objects as dicts (or as
-    Pairs when `keep_pairs`). Raises ValueError (json.JSONDecodeError is one)."""
-    hook = {"object_pairs_hook": Pairs} if keep_pairs else {"object_pairs_hook": dict}
-    return json.loads(text, parse_int=Number, parse_float=Number, parse_constant=_no_constant, **hook)
+    """Parse JSON text with every number kept as a Number and NaN and Infinity refused; objects as Pairs when
+    `keep_pairs` (a file to send), else as dicts with a key given twice refused (an answer). Raises ValueError
+    (json.JSONDecodeError is one) or RecursionError."""
+    hook = Pairs if keep_pairs else _unique
+    return json.loads(text, parse_int=Number, parse_float=Number, parse_constant=_no_constant,
+                      object_pairs_hook=hook)
+
+
+def depth(value: Any) -> int:
+    """How deep arrays and objects nest in a parsed value, counted without recursion."""
+    deepest, stack = 0, [(value, 1)]
+    while stack:
+        v, d = stack.pop()
+        if isinstance(v, (dict, list)):
+            deepest = max(deepest, d)
+            children = v.values() if isinstance(v, dict) else (x[1] if isinstance(v, Pairs) else x for x in v)
+            stack.extend((c, d + 1) for c in children)
+    return deepest
 
 
 def dump(value: Any, shown: bool = True, indent: Optional[int] = None, _level: int = 0) -> str:
@@ -218,19 +268,21 @@ def document_from_bytes(raw: bytes, name: str) -> bytes:
     """The document to send, from a file's bytes: checked to be one JSON object, and re-encoded compact UTF-8
     (design.md §10) with its numbers, key order and keys given twice exactly as written. Fails with a usage error,
     before anything is sent, for bytes that are not UTF-8, a byte order mark, text that is not JSON (NaN and Infinity
-    included) or a JSON value that is not an object."""
+    included), nesting too deep, or a JSON value that is not an object."""
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
         raise Fail("usage", f"{name} is not UTF-8 text") from None
-    if text.startswith("\ufeff"):
+    if text.startswith("\U0000feff"):
         raise Fail("usage", f"{name} starts with a byte order mark, which Coffer refuses: remove it")
     try:
         value = parse_json(text, keep_pairs=True)
+        if depth(value) > MAX_DEPTH:
+            raise RecursionError
         if not isinstance(value, Pairs):
             raise Fail("usage", f"{name} holds a JSON {_kind(value)}, not an object: a document is one JSON object")
         return dump(value, shown=False).encode("utf-8")
-    except RecursionError:      # in the parser (before Python 3.14) or in dump
+    except RecursionError:      # in the parser (before Python 3.14), or the depth check above
         raise Fail("usage", f"{name} nests too deeply (Coffer takes at most 100 levels)") from None
     except ValueError as e:
         raise Fail("usage", f"{name} is not valid JSON: {clean(e)}") from None
@@ -248,26 +300,27 @@ def _kind(value: Any) -> str:
 
 # -- output ----------------------------------------------------------------------------------------------------------
 
+_ANY_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])coffer_[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
+_SPACE = "\\u%04x" % 0x20
+
+
 class Output:
-    """Everything the tool writes goes through here, as UTF-8: standard output for results, standard error for the
-    rest. Every secret it knows (the token in use, a token just minted once it has been shown) is replaced by
-    "[token]" wherever it appears."""
+    """Everything the tool writes goes through here, as UTF-8.
+
+    Standard output is held until the command has succeeded and then written whole, or not at all: if it holds the
+    token in use, nothing of it is written and the command fails (exit 6), so a document is never printed altered.
+    Standard error replaces the token in use, and any other string of a token's exact form, with "[token]"."""
 
     def __init__(self, stdout: Any, stderr: Any):
         self._stdout, self._stderr = stdout, stderr
         self._secrets: List[str] = []
+        self._pending: List[str] = []
         self.redacted = False
+        self.stdout_broken = False
 
     def hide(self, secret: Optional[str]) -> None:
         if secret and secret not in self._secrets:
             self._secrets.append(secret)
-
-    def _redact(self, text: str) -> str:
-        for secret in self._secrets:
-            if secret in text:
-                text = text.replace(secret, "[token]")
-                self.redacted = True
-        return text
 
     @staticmethod
     def _write(stream: Any, text: str) -> None:
@@ -275,22 +328,51 @@ class Output:
         stream.flush()
 
     def out(self, text: str = "") -> None:
-        self._write(self._stdout, self._redact(text) + "\n")
+        self._pending.append(text + "\n")
 
     def err(self, text: str) -> None:
-        self._write(self._stderr, self._redact(text) + "\n")
+        shown = text
+        for secret in self._secrets:
+            shown = shown.replace(secret, "[token]")
+        shown = _ANY_TOKEN.sub("[token]", shown)
+        if shown != text:
+            self.redacted = True
+        self._write(self._stderr, shown + "\n")
 
-    def new_secret(self, secret: str) -> None:
+    def finish(self) -> None:
+        """Write what the command printed, all of it or, when it holds the token in use, none of it."""
+        text, self._pending = "".join(self._pending), []
+        if any(secret in text for secret in self._secrets):
+            raise Fail("token_in_output", "the answer holds the token this tool is using, so it was not printed; a "
+                                          "token stored in a document is exposed to everyone who can read it: "
+                                          "revoke it and mint a new one")
+        if text:
+            self._write(self._stdout, text)
+
+    def discard(self) -> None:
+        self._pending = []
+
+    def new_secret(self, secret: str, token_id: str) -> None:
         """A newly minted token: the one secret the tool prints, once, alone on standard output. From then on it is
-        hidden like the token in use."""
-        self._write(self._stdout, secret + "\n")
+        hidden like the token in use. If it cannot be written, the token is live and its secret lost: say so."""
+        try:
+            self._write(self._stdout, secret + "\n")
+        except OSError:
+            self.stdout_broken = True
+            self.hide(secret)
+            raise Fail("secret_not_shown", f"the token {token_id} was minted, but its secret could not be written to "
+                                           f"standard output and is lost; revoke it: coffer tokens revoke {token_id}")
         self.hide(secret)
 
     def json(self, value: Any) -> None:
         self.out(dump(value, shown=True, indent=2))
 
     def table(self, header: Sequence[str], rows: Sequence[Sequence[Any]]) -> None:
-        cells = [list(header)] + [[clean(c) for c in row] for row in rows]
+        """A table. Every cell is cleaned, and every cell but the last also has its spaces escaped, so that no text
+        from the server can spill into the next column; the column of free text (a label) is put last."""
+        last = len(header) - 1
+        cells = [list(header)] + [[clean(c) if i == last else clean(c).replace(" ", _SPACE)
+                                   for i, c in enumerate(row)] for row in rows]
         widths = [max(len(r[i]) for r in cells) for i in range(len(header))]
         for r in cells:
             self.out("  ".join(c.ljust(w) for c, w in zip(r, widths)).rstrip())
@@ -300,10 +382,11 @@ class Output:
 
 _SEGMENT = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
 _ETAG = re.compile(r"[1-9][0-9]{0,9}-[0-9a-f]{8}")
+_WHOLE = re.compile(r"[1-9][0-9]{0,9}")
 _TOKEN_ID = re.compile(r"[0-9a-f]{16}")
 _TOKEN = re.compile(r"coffer_[A-Za-z0-9_-]{43}")
-_LOOKS_LIKE_TOKEN = re.compile(r"coffer_[A-Za-z0-9_-]{20,}")
-_TIME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})")
+_TIME = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})T([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]{1,6}))?"
+                   r"(?:(Z)|([+-])([0-9]{2}):([0-9]{2}))")
 _RELATIVE = re.compile(r"([1-9][0-9]{0,5})([dhm])")
 PATH_RULE = ("segments of a-z, 0-9, '-', '_' and '.' joined by '/', each starting with a letter or digit and at "
              "most 64 characters, at most 200 in all (design.md section 2)")
@@ -313,7 +396,7 @@ def check_path(path: str, document: bool = False) -> str:
     """`path` itself when it follows design.md §2 (and has two segments or more when `document`); a usage error that
     says why otherwise. Nothing is corrected: the service is the judge, this is for a clearer message."""
     if not path or len(path) > 200 or not all(_SEGMENT.fullmatch(s) for s in path.split("/")):
-        raise Fail("usage", f"not a valid path: {clean(path)!s}; a path is {PATH_RULE}")
+        raise Fail("usage", f"not a valid path: {clean(path)}; a path is {PATH_RULE}")
     if document and "/" not in path:
         raise Fail("usage", f"{clean(path)} is not a document's path: a document's path is its collection's "
                             "path and one more segment")
@@ -343,7 +426,7 @@ def check_etag(value: str) -> str:
 
 
 def check_number(value: str, what: str) -> int:
-    if not re.fullmatch(r"[1-9][0-9]{0,9}", value) or int(value) > MAX_NUMBER:
+    if not isinstance(value, str) or not _WHOLE.fullmatch(value) or int(value) > MAX_NUMBER:
         raise Fail("usage", f"{what} must be a whole number from 1 to {MAX_NUMBER}")
     return int(value)
 
@@ -368,9 +451,29 @@ def expiry(value: str, now: Optional[datetime] = None) -> Tuple[str, bool]:
     return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), True
 
 
+def instant(value: Any) -> Optional[datetime]:
+    """The moment an RFC 3339 time with its zone names, or None for anything else."""
+    m = _TIME.fullmatch(value) if isinstance(value, str) else None
+    if m is None:
+        return None
+    try:
+        year, month, day, hour, minute, second = (int(g) for g in m.groups()[:6])
+        zone = timezone.utc
+        if not m.group(8):
+            if int(m.group(11)) > 59:
+                return None
+            offset = timedelta(hours=int(m.group(10)), minutes=int(m.group(11)))
+            zone = timezone(-offset if m.group(9) == "-" else offset)
+        fraction = int((m.group(7) or "0").ljust(6, "0"))
+        return datetime(year, month, day, hour, minute, second, fraction, tzinfo=zone)
+    except (ValueError, OverflowError):
+        return None
+
+
 # -- configuration (design.md §9) ------------------------------------------------------------------------------------
 
 PROFILE_KEYS = {"url", "token", "ca_file", "timeout", "plain_http"}
+MAX_CONFIG = 1024 * 1024
 
 
 class Profile:
@@ -399,7 +502,7 @@ def is_loopback(host: str) -> bool:
 
 def parse_url(url: str, plain_http: bool, source: str) -> Tuple[str, str, int, str]:
     """(scheme, host, port, path prefix) of a service address. https always; http only to a loopback host, or with
-    the profile's `plain_http`. No user or password, query or fragment."""
+    the profile's `plain_http`. No user or password, query, fragment or port 0."""
     where = f"the address of {source}"
     try:
         parts = urlsplit(url)
@@ -413,6 +516,8 @@ def parse_url(url: str, plain_http: bool, source: str) -> Tuple[str, str, int, s
         raise Fail("config", f"{where} holds a user or password; the token is the only credential")
     if parts.query or parts.fragment or "?" in url or "#" in url:
         raise Fail("config", f"{where} has a query or fragment; give the service's address only")
+    if port == 0:
+        raise Fail("config", f"{where} names port 0, which no service listens on")
     base = parts.path.rstrip("/")
     if base and not re.fullmatch(r"(/[A-Za-z0-9._~-]+)+", base):
         raise Fail("config", f"{where} has a path coffer does not take (letters, digits and . _ ~ - only)")
@@ -426,16 +531,11 @@ def parse_url(url: str, plain_http: bool, source: str) -> Tuple[str, str, int, s
     return scheme, host, port or (443 if scheme == "https" else 80), base
 
 
-def _no_duplicates(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
-    keys = [k for k, _ in pairs]
-    if len(set(keys)) != len(keys):
-        raise ValueError("a key is given twice")
-    return dict(pairs)
-
-
 def private_file_problem(st: os.stat_result, uid: int) -> Optional[str]:
-    """Why a config file holding tokens is not private, or None: it must belong to the user running the tool and be
-    readable and writable by nobody else (as ssh asks of its keys)."""
+    """Why a config file holding tokens is not private, or None: it must be a regular file that belongs to the user
+    running the tool and that nobody else can read or change (as ssh asks of its keys)."""
+    if not stat.S_ISREG(st.st_mode):
+        return "it is not a regular file"
     if st.st_uid != uid:
         return "it belongs to another user"
     if stat.S_IMODE(st.st_mode) & 0o077:
@@ -444,24 +544,31 @@ def private_file_problem(st: os.stat_result, uid: int) -> Optional[str]:
 
 
 def read_config(path: str) -> Dict[str, Any]:
-    """The config file, checked: private, valid JSON with no key given twice, the keys coffer knows. A message never
-    quotes the file's content."""
+    """The config file, checked: a private regular file (opened without following a link and without waiting on a
+    pipe), valid JSON with no key given twice, the keys coffer knows. A message never quotes the file's content."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, flags)
     except FileNotFoundError:
         raise Fail("config", f"no configuration: write {path} (see coffer --help and the README), or set "
                              "COFFER_URL and COFFER_TOKEN") from None
     except OSError as e:
         raise Fail("config", f"cannot open {path}: {clean(e.strerror)} (a symbolic link is not followed)") from None
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode):
+        os.close(fd)
+        raise Fail("config", f"{path} is not a regular file")
     with os.fdopen(fd, "rb") as f:
         if os.name != "nt":   # Windows has no such mode bits; there the file's folder must be private instead
-            problem = private_file_problem(os.fstat(f.fileno()), os.getuid())
+            problem = private_file_problem(st, os.getuid())
             if problem:
                 raise Fail("config", f"{path} holds tokens, but {problem}; make it private with: chmod 600 {path}")
-        raw = f.read(1024 * 1024)
+        raw = f.read(MAX_CONFIG + 1)
+    if len(raw) > MAX_CONFIG:
+        raise Fail("config", f"{path} is larger than {MAX_CONFIG} bytes")
     try:
-        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
-    except (UnicodeDecodeError, ValueError) as e:
+        data = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    except (UnicodeDecodeError, ValueError, RecursionError) as e:
         where = f" (line {e.lineno}, column {e.colno})" if isinstance(e, json.JSONDecodeError) else ""
         raise Fail("config", f"{path} is not valid JSON, or gives a key twice{where}") from None
     if not isinstance(data, dict) or not set(data) <= {"default", "servers"} or "servers" not in data \
@@ -473,7 +580,8 @@ def read_config(path: str) -> Dict[str, Any]:
 
 def load_profile(server: Optional[str], environ: Dict[str, str], path: Optional[str] = None) -> Profile:
     """The profile to use: the config file's `server` when --server is given; else the environment pair COFFER_URL
-    and COFFER_TOKEN when either is set (both are then required); else the config file's default."""
+    and COFFER_TOKEN when either is set (both are then required); else the config file's default. A name read from
+    the file is never quoted in a message, since a mistaken file might hold a token there."""
     path = path or config_path()
     if server is None:
         url, token = environ.get("COFFER_URL"), environ.get("COFFER_TOKEN")
@@ -485,14 +593,19 @@ def load_profile(server: Optional[str], environ: Dict[str, str], path: Optional[
             check_token(token, "COFFER_TOKEN")
             return Profile("the environment (COFFER_URL)", url, token)
     data = read_config(path)
-    name = server if server is not None else data.get("default")
-    if not name:
-        raise Fail("config", f'{path} names no "default" server: give --server NAME')
     servers = data["servers"]
-    if name not in servers:
-        raise Fail("config", f"{path} has no server named {clean(name)}")
+    if server is not None:
+        if server not in servers:
+            raise Fail("config", f"{path} has no server named {clean(server)} (given with --server)")
+        name, source = server, f"the server {clean(server)} in {path}"
+    else:
+        name = data.get("default")
+        if not name:
+            raise Fail("config", f'{path} names no "default" server: give --server NAME')
+        if name not in servers:
+            raise Fail("config", f'the "default" of {path} names no server in its "servers"')
+        source = f'the "default" server in {path}'
     entry = servers[name]
-    source = f"the server {clean(name)} in {path}"
     if not isinstance(entry, dict) or not set(entry) <= PROFILE_KEYS or not {"url", "token"} <= set(entry):
         raise Fail("config", f'{source} must hold "url" and "token", and may hold "ca_file", "timeout" and '
                              '"plain_http", nothing else')
@@ -501,14 +614,15 @@ def load_profile(server: Optional[str], environ: Dict[str, str], path: Optional[
     if not isinstance(url, str) or not isinstance(token, str):
         raise Fail("config", f"{source}: url and token must be strings")
     check_token(token, source)
-    if ca_file is not None and not isinstance(ca_file, str):
-        raise Fail("config", f"{source}: ca_file must be the path of a file of trusted certificates")
+    if ca_file is not None:
+        if not isinstance(ca_file, str) or not os.path.isabs(os.path.expanduser(ca_file)):
+            raise Fail("config", f"{source}: ca_file must be the absolute path (or one starting with ~/) of a file "
+                                 "of trusted certificates")
+        ca_file = os.path.expanduser(ca_file)
     if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not 0 < timeout <= 3600:
         raise Fail("config", f"{source}: timeout must be a number of seconds from 1 to 3600")
     if plain is not None and not isinstance(plain, bool):
         raise Fail("config", f"{source}: plain_http must be true or false")
-    if ca_file is not None:
-        ca_file = os.path.expanduser(ca_file)
     return Profile(source, url, token, ca_file, float(timeout), bool(plain))
 
 
@@ -519,10 +633,37 @@ def check_token(token: str, source: str) -> None:
         raise Fail("config", f"the token of {source} is not a Coffer token (coffer_ and 43 more characters)")
 
 
+def tls_context(ca_file: Optional[str]) -> ssl.SSLContext:
+    """A client TLS context that verifies certificates and host names, and that no environment variable changes:
+    unlike ssl.create_default_context it writes no key log file (SSLKEYLOGFILE), and it trusts either the profile's
+    ca_file alone or the system's authorities from their compiled-in place, never SSL_CERT_FILE or SSL_CERT_DIR."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)      # CERT_REQUIRED and check_hostname
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    if ca_file is not None:
+        ctx.load_verify_locations(cafile=ca_file)
+    elif os.name == "nt":
+        for store in ("CA", "ROOT"):
+            for cert, encoding, trust in ssl.enum_certificates(store):   # type: ignore[attr-defined]
+                if encoding == "x509_asn" and (trust is True or "1.3.6.1.5.5.7.3.1" in trust):
+                    try:
+                        ctx.load_verify_locations(cadata=cert)
+                    except ssl.SSLError:
+                        pass
+    else:
+        paths = ssl.get_default_verify_paths()
+        cafile = paths.openssl_cafile if paths.openssl_cafile and os.path.isfile(paths.openssl_cafile) else None
+        capath = paths.openssl_capath if paths.openssl_capath and os.path.isdir(paths.openssl_capath) else None
+        if cafile is None and capath is None:
+            raise Fail("config", "this Python's OpenSSL has no trusted authorities at its default place "
+                                 f"({clean(paths.openssl_cafile)}); give the server's authority with ca_file")
+        ctx.load_verify_locations(cafile=cafile, capath=capath)
+    return ctx
+
+
 # -- HTTP (design.md §5) ---------------------------------------------------------------------------------------------
 
 class Answer:
-    def __init__(self, status: int, headers: Dict[str, str], data: Any):
+    def __init__(self, status: int, headers: Dict[str, str], data: Dict[str, Any]):
         self.status, self.headers, self.data = status, headers, data
 
 
@@ -569,31 +710,60 @@ def envelope_lines(doc: Dict[str, Any]) -> List[str]:
     return lines
 
 
+def entries_of(data: Dict[str, Any], key: str) -> List[Dict[str, Any]]:
+    """The list `key` of an answer, every entry an object."""
+    items = data.get(key)
+    if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+        raise bad_answer(f"it has no {key} list of objects")
+    return items
+
+
+def version_of(entry: Dict[str, Any]) -> int:
+    v = entry.get("version")
+    if not isinstance(v, Number) or not _WHOLE.fullmatch(v.text):
+        raise bad_answer("a version is not a whole number")
+    return int(v.text)
+
+
+def etag_of(entry: Dict[str, Any]) -> str:
+    v = entry.get("etag")
+    if not isinstance(v, str) or not _ETAG.fullmatch(v):
+        raise bad_answer("an etag is malformed")
+    return v
+
+
+def token_id_of(entry: Dict[str, Any]) -> str:
+    v = entry.get("id")
+    if not isinstance(v, str) or not _TOKEN_ID.fullmatch(v):
+        raise bad_answer("a token's id is malformed")
+    return v
+
+
 class Client:
     """Requests to one service with one token, over http.client: no redirect followed, no proxy, TLS certificates and
-    host names verified, every request bounded by the timeout as a whole."""
+    host names verified, and every request ended within the timeout, whatever it waits on."""
 
     def __init__(self, profile: Profile, out: Output):
         self.profile, self.out = profile, out
         self.timeout = profile.timeout
         self._context: Optional[ssl.SSLContext] = None
 
-    def _connection(self) -> http.client.HTTPConnection:
+    def _connection(self, timeout: float) -> http.client.HTTPConnection:
         p = self.profile
         if p.scheme == "https":
             if self._context is None:
                 try:
-                    self._context = ssl.create_default_context(cafile=p.ca_file)
+                    self._context = tls_context(p.ca_file)
                 except (OSError, ssl.SSLError):
                     raise Fail("config", f"cannot read ca_file of {p.name}: it must be a file of PEM certificates")
-            return http.client.HTTPSConnection(p.host, p.port, timeout=self.timeout, context=self._context)
-        return http.client.HTTPConnection(p.host, p.port, timeout=self.timeout)
+            return http.client.HTTPSConnection(p.host, p.port, timeout=timeout, context=self._context)
+        return http.client.HTTPConnection(p.host, p.port, timeout=timeout)
 
     def request(self, method: str, path: str, query: Optional[Sequence[Tuple[str, str]]] = None,
                 body: Optional[bytes] = None, headers: Optional[Dict[str, str]] = None,
                 ok: Sequence[int] = (200, 201)) -> Answer:
         """The parsed answer to `method` on /v1/`path`, for a status in `ok`; ApiFail for an error answer, Fail for
-        anything else (no answer in time, a redirect, an answer that is not JSON)."""
+        anything else (no answer in time, a redirect, an answer that is not one JSON object)."""
         target = self.profile.base + "/v1/" + quote(path, safe="/")
         if query:
             target += "?" + urlencode(list(query))
@@ -602,17 +772,23 @@ class Client:
         if body is not None:
             h["Content-Type"] = "application/json"
         h.update(headers or {})
+        if self._context is None and self.profile.scheme == "https":
+            self._connection(1.0)     # builds the TLS context here, so that its errors are not taken for a timeout
         status, answer_headers, raw = self._exchange(method, target, body, h)
         if 300 <= status < 400:
             raise Fail("bad_answer", f"the server answered {status}, a redirect, which coffer does not follow (it "
                                      "would send the token elsewhere): check the address in the configuration")
         try:
             data = parse_json(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError, RecursionError):
+            if depth(data) > MAX_DEPTH:
+                raise RecursionError
+        except RecursionError:
+            raise bad_answer(f"it is nested more than {MAX_DEPTH} deep") from None
+        except (UnicodeDecodeError, ValueError):
             data = None
         if not isinstance(data, dict):
-            raise Fail("bad_answer", f"the server's answer ({status}) is not a JSON object: is the address that of "
-                                     "a Coffer service?")
+            raise Fail("bad_answer", f"the server's answer ({status}) is not one JSON object without a key given "
+                                     "twice: is the address that of a Coffer service?")
         if status in ok:
             return Answer(status, answer_headers, data)
         if status >= 400 and isinstance(data.get("error"), str):
@@ -621,69 +797,127 @@ class Client:
 
     def _exchange(self, method: str, target: str, body: Optional[bytes],
                   headers: Dict[str, str]) -> Tuple[int, Dict[str, str], bytes]:
+        """One request and its whole answer, done in a worker thread that this thread waits for at most the timeout.
+        So the deadline holds whatever the worker is blocked in: a name lookup (which cannot be interrupted), a
+        connection, the TLS handshake or a slow answer. At the deadline the worker's socket is shut down; each of its
+        socket operations also times out on its own, so the worker ends soon after."""
         where = f"{clean(self.profile.host)}:{self.profile.port}"
-        conn = self._connection()
-        expired = threading.Event()
+        deadline = time.monotonic() + self.timeout
+        state: Dict[str, Any] = {}
+        finished = threading.Event()
 
-        def abort() -> None:          # the whole request's deadline: end the connection, wherever it is waiting
-            expired.set()
-            sock = conn.sock
-            if sock is not None:
+        def work() -> None:
+            try:
+                state["result"] = self._talk(method, target, body, headers, deadline, state)
+            except BaseException as e:   # handed to the waiting thread
+                state["error"] = e
+            finally:
+                finished.set()
+
+        threading.Thread(target=work, name="coffer-request", daemon=True).start()
+        if not finished.wait(self.timeout):
+            fd = state.get("fd")
+            if fd is not None and not finished.is_set():
+                # Through a duplicate of the descriptor: http.client may already have closed its socket object
+                # while the answer's reader still holds the connection open.
                 try:
-                    socket.socket.shutdown(sock, socket.SHUT_RDWR)
+                    dup = socket.fromfd(fd, socket.AF_INET, socket.SOCK_STREAM)
+                    try:
+                        dup.shutdown(socket.SHUT_RDWR)
+                    finally:
+                        dup.close()
                 except OSError:
                     pass
-        timer = threading.Timer(self.timeout, abort)
-        timer.daemon = True
-        timer.start()
-        try:
-            conn.request(method, target, body=body, headers=headers)
-            response = conn.getresponse()
-            raw = response.read(MAX_ANSWER + 1)
-            if expired.is_set():      # the deadline cut the answer short, which can look like a short answer
-                raise Fail("unreachable", f"no complete answer from {where} within {self.timeout:g} s")
-            if len(raw) > MAX_ANSWER:
-                raise Fail("bad_answer", f"the server's answer is larger than {MAX_ANSWER} bytes")
-            return response.status, {k.lower(): v for k, v in response.getheaders()}, raw
-        except ssl.SSLCertVerificationError as e:
+            raise Fail("unreachable", f"no complete answer from {where} within {self.timeout:g} s")
+        error = state.get("error")
+        if error is None:
+            return state["result"]
+        if isinstance(error, Fail):
+            raise error
+        if isinstance(error, ssl.SSLCertVerificationError):
             raise Fail("unreachable", f"could not reach {where}: its TLS certificate is not trusted "
-                                      f"({clean(e.verify_message)}); coffer always verifies certificates (a "
-                                      "private authority can be added with ca_file)") from None
-        except (OSError, http.client.HTTPException) as e:
-            if expired.is_set() or isinstance(e, socket.timeout):
-                raise Fail("unreachable", f"no complete answer from {where} within {self.timeout:g} s") from None
-            if isinstance(e, OSError):          # refused, reset, no route, name lookup, TLS handshake
-                reason = clean(getattr(e, "strerror", None) or type(e).__name__)
-                raise Fail("unreachable", f"could not reach {where}: {reason}") from None
-            raise Fail("bad_answer", f"the answer from {where} is not valid HTTP") from None
+                                      f"({clean(error.verify_message)}); coffer always verifies certificates (a "
+                                      "private authority can be given with ca_file)")
+        if isinstance(error, socket.timeout):
+            raise Fail("unreachable", f"no complete answer from {where} within {self.timeout:g} s")
+        if isinstance(error, OSError):          # refused, reset, no route, name lookup, TLS handshake
+            reason = clean(getattr(error, "strerror", None) or type(error).__name__)
+            raise Fail("unreachable", f"could not reach {where}: {reason}")
+        if isinstance(error, http.client.HTTPException):
+            raise Fail("bad_answer", f"the answer from {where} is not valid HTTP")
+        raise error
+
+    def _talk(self, method: str, target: str, body: Optional[bytes], headers: Dict[str, str], deadline: float,
+              state: Dict[str, Any]) -> Tuple[int, Dict[str, str], bytes]:
+        def left() -> float:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("deadline")
+            return remaining
+
+        conn = self._connection(left())
+        try:
+            conn.connect()                       # each step of the connection times out on its own as well
+            state["fd"] = conn.sock.fileno()
+            conn.sock.settimeout(left())
+            conn.request(method, target, body=body, headers=headers)
+            conn.sock.settimeout(left())
+            response = conn.getresponse()        # may close conn.sock; the answer's reader keeps the connection
+            chunks: List[bytes] = []
+            total = 0
+            while True:
+                left()
+                chunk = response.read(min(65536, MAX_ANSWER + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+                if total > MAX_ANSWER:
+                    raise Fail("bad_answer", f"the server's answer is larger than {MAX_ANSWER} bytes")
+            return response.status, {k.lower(): v for k, v in response.getheaders()}, b"".join(chunks)
         finally:
-            timer.cancel()
             conn.close()
 
-    def pages(self, path: str, key: str, limit: Optional[int],
-              query: Sequence[Tuple[str, str]] = ()) -> Tuple[Dict[str, Any], List[Any]]:
-        """Follow a paged answer (history, tokens) to its end, or until `limit` entries: (the first answer, every
-        entry). The first answer's `next` is set to where a later call would go on, or null."""
+    def pages(self, path: str, key: str, cursor: Any, limit: Optional[int]) -> Tuple[Dict[str, Any], List[Any]]:
+        """Follow a paged answer (history, tokens) to its end, or until `limit` entries: (the first answer with every
+        entry, every entry). The answer's `next` says where a later call would go on, or is null. `cursor(entry)` is
+        an entry's key, which the service's `next` must repeat for the page's last entry. The answer is not usable,
+        and the paging stops, when a page is empty but says more follow, when `next` is not the page's last entry's
+        key or names a page already read, or when there are more than MAX_ENTRIES entries without --limit."""
+        ceiling = limit if limit is not None else MAX_ENTRIES
         entries: List[Any] = []
+        seen = set()
         first: Optional[Dict[str, Any]] = None
         before: Optional[str] = None
+        following: Any = None
         while True:
-            want = PAGE if limit is None else min(PAGE, limit - len(entries))
-            q = list(query) + [("limit", str(want))] + ([("before", before)] if before is not None else [])
+            want = min(PAGE, ceiling - len(entries))
+            q = [("limit", str(want))] + ([("before", before)] if before is not None else [])
             data = self.request("GET", path, q).data
-            items = data.get(key)
-            if not isinstance(items, list):
-                raise Fail("bad_answer", f"the server's answer has no {key} list")
-            first = first or data
-            entries += items
+            items = entries_of(data, key)
             following = data.get("next")
-            if following is None or (limit is not None and len(entries) >= limit):
+            first = first or data
+            if len(items) > want:                 # more than asked for: keep what was asked for
+                items = items[:want]
+                following = cursor(items[-1]) if items else None
+            entries += items
+            if following is None:
+                break
+            if not items:
+                raise bad_answer("a page holds no entry but says more follow")
+            last = cursor(items[-1])
+            if following != last or following in seen:
+                raise bad_answer("a page's next does not move on from its last entry")
+            seen.add(following)
+            if len(entries) >= ceiling:
+                if limit is None:
+                    raise bad_answer(f"the list has more than {MAX_ENTRIES} entries; give --limit to read part of it")
                 break
             before = str(following)
-        first = dict(first)
-        first[key] = entries
-        first["next"] = data.get("next")
-        return first, entries
+        result = dict(first)
+        result[key] = entries
+        result["next"] = following
+        return result, entries
 
 
 # -- the commands (design.md §9) -------------------------------------------------------------------------------------
@@ -722,18 +956,22 @@ def cmd_collections_undrop(args: argparse.Namespace, client: Client, out: Output
 
 def cmd_collections_ls(args: argparse.Namespace, client: Client, out: Output) -> int:
     data = client.request("GET", "collections").data
+    items = entries_of(data, "collections")
     if args.json:
         return done(args, out, data)
-    items = data.get("collections") or []
     out.table(("PATH", "CREATED_AT", "DROPPED_AT"),
-              [(c.get("path"), c.get("created_at"), c.get("dropped_at")) for c in items if isinstance(c, dict)])
+              [(c.get("path"), c.get("created_at"), c.get("dropped_at")) for c in items])
     return 0
 
 
-def token_lines(entry: Dict[str, Any]) -> List[str]:
+def scopes_text(entry: Dict[str, Any], sep: str) -> str:
     scopes = entry.get("scopes") if isinstance(entry.get("scopes"), list) else []
+    return sep.join(clean(s) for s in scopes)
+
+
+def token_lines(entry: Dict[str, Any]) -> List[str]:
     return [f"id: {clean(entry.get('id'))}", f"label: {clean(entry.get('label'))}",
-            "scopes: " + " ".join(clean(s) for s in scopes), f"expires: {clean(entry.get('expires'))}",
+            "scopes: " + scopes_text(entry, " "), f"expires: {clean(entry.get('expires'))}",
             f"minted_by: {clean(entry.get('minted_by'))}", f"created_at: {clean(entry.get('created_at'))}",
             f"revoked_at: {clean(entry.get('revoked_at'))}", f"active: {clean(entry.get('active'))}"]
 
@@ -750,35 +988,31 @@ def cmd_tokens_mint(args: argparse.Namespace, client: Client, out: Output) -> in
     data = client.request("POST", "tokens", body=dump(body, shown=False).encode("utf-8")).data
     secret = data.get("token")
     if not isinstance(secret, str) or not _TOKEN.fullmatch(secret):
-        raise Fail("bad_answer", "the server's answer to the mint holds no token")
+        raise bad_answer("the answer to the mint holds no token")
     if secret == client.profile.token:
-        raise Fail("bad_answer", "the server's answer to the mint holds the token in use, not a new one: it is "
-                                 "not shown")
-    out.new_secret(secret)
+        raise bad_answer("the answer to the mint holds the token in use, not a new one (it is not shown)")
     entry = {k: v for k, v in data.items() if k != "token"}
+    out.new_secret(secret, clean(entry.get("id")))
     if args.json:
         out.err(dump(entry, shown=True, indent=2))
     else:
         out.err("minted a token; its secret is on standard output, shown this once:")
         for line in token_lines(entry):
             out.err("  " + line)
-        if asked is not None and entry.get("expires") != asked and entry.get("expires") is not None:
-            out.err(f"  note: the server set the expiry to {clean(entry.get('expires'))}, not the {asked} asked "
-                    "for (a token expires no later than its minter)")
+        got, wanted = instant(entry.get("expires")), instant(asked)
+        if got is not None and wanted is not None and got < wanted:
+            out.err(f"  note: the server set the expiry to {clean(entry.get('expires'))}, earlier than the {asked} "
+                    "asked for (a token expires no later than its minter)")
     return 0
 
 
 def cmd_tokens_ls(args: argparse.Namespace, client: Client, out: Output) -> int:
-    data, entries = client.pages("tokens", "tokens", args.limit)
+    data, entries = client.pages("tokens", "tokens", token_id_of, args.limit)
     if args.json:
         return done(args, out, data)
-    rows = []
-    for e in entries:
-        if isinstance(e, dict):
-            scopes = e.get("scopes") if isinstance(e.get("scopes"), list) else []
-            rows.append((e.get("id"), "yes" if e.get("active") is True else "no", e.get("expires"),
-                         e.get("revoked_at"), e.get("label"), " ".join(clean(s) for s in scopes)))
-    out.table(("ID", "ACTIVE", "EXPIRES", "REVOKED_AT", "LABEL", "SCOPES"), rows)
+    out.table(("ID", "ACTIVE", "EXPIRES", "REVOKED_AT", "SCOPES", "LABEL"),
+              [(e.get("id"), "yes" if e.get("active") is True else "no", e.get("expires"), e.get("revoked_at"),
+                scopes_text(e, ","), e.get("label")) for e in entries])
     if data.get("next") is not None:
         out.err(f"more tokens follow; --limit {args.limit} stopped the list")
     return 0
@@ -793,13 +1027,14 @@ def cmd_tokens_revoke(args: argparse.Namespace, client: Client, out: Output) -> 
 def cmd_ls(args: argparse.Namespace, client: Client, out: Output) -> int:
     path = check_path(args.collection)
     data = client.request("GET", "docs/" + path, [("deleted", "1")] if args.deleted else None).data
-    if not isinstance(data.get("documents"), list):
+    if "documents" not in data:
         raise Fail("usage", f"{clean(path)} is a document, not a collection: use coffer get")
+    documents = entries_of(data, "documents")
     if args.json:
         return done(args, out, data)
-    out.table(("PATH", "VERSION", "ETAG", "WRITTEN_AT", "WRITER", "DELETED"),
-              [(d.get("path"), d.get("version"), d.get("etag"), d.get("written_at"), d.get("writer"),
-                "deleted" if d.get("deleted") is True else "") for d in data["documents"] if isinstance(d, dict)])
+    out.table(("PATH", "VERSION", "ETAG", "WRITTEN_AT", "DELETED", "WRITER"),
+              [(d.get("path"), d.get("version"), d.get("etag"), d.get("written_at"),
+                "deleted" if d.get("deleted") is True else "", d.get("writer")) for d in documents])
     return 0
 
 
@@ -835,9 +1070,11 @@ def newest_version(client: Client, path: str) -> Optional[Dict[str, Any]]:
         if e.status == 404 and e.error == "not_found":
             return None
         raise
-    versions = data.get("versions")
-    if not isinstance(versions, list) or not versions or not isinstance(versions[0], dict):
-        raise Fail("bad_answer", "the server's history answer holds no version")
+    versions = entries_of(data, "versions")
+    if not versions:
+        raise bad_answer("the history holds no version")
+    version_of(versions[0])
+    etag_of(versions[0])
     return versions[0]
 
 
@@ -847,7 +1084,7 @@ def write_document(client: Client, path: str, body: bytes, base: Optional[Dict[s
     if base is None or base.get("deleted") is True:
         condition = {"If-None-Match": "*"}
     else:
-        condition = {"If-Match": '"' + check_etag(str(base.get("etag"))) + '"'}
+        condition = {"If-Match": '"' + etag_of(base) + '"'}
     return client.request("PUT", "docs/" + path, body=body, headers=condition)
 
 
@@ -856,13 +1093,19 @@ def saved_line(verb: str, data: Dict[str, Any]) -> str:
 
 
 def read_input(name: str) -> bytes:
-    if name == "-":
-        return sys.stdin.buffer.read()
+    """A document file's bytes (`-`: standard input), read up to just past the largest document the service can be
+    set to take."""
     try:
-        with open(name, "rb") as f:
-            return f.read()
+        if name == "-":
+            raw = sys.stdin.buffer.read(MAX_FILE + 1)
+        else:
+            with open(name, "rb") as f:
+                raw = f.read(MAX_FILE + 1)
     except OSError as e:
         raise Fail("usage", f"cannot read {clean(name)}: {clean(e.strerror)}") from None
+    if len(raw) > MAX_FILE:
+        raise Fail("usage", f"{clean(name)} is larger than any document Coffer takes ({MAX_FILE} bytes at most)")
+    return raw
 
 
 def cmd_put(args: argparse.Namespace, client: Client, out: Output) -> int:
@@ -887,12 +1130,12 @@ def cmd_rm(args: argparse.Namespace, client: Client, out: Output) -> int:
 
 def cmd_history(args: argparse.Namespace, client: Client, out: Output) -> int:
     path = check_path(args.path, document=True)
-    data, versions = client.pages("history/" + path, "versions", args.limit)
+    data, versions = client.pages("history/" + path, "versions", lambda v: Number(str(version_of(v))), args.limit)
     if args.json:
         return done(args, out, data)
-    out.table(("VERSION", "ETAG", "WRITTEN_AT", "WRITER", "WRITER_ID", "DELETED"),
-              [(v.get("version"), v.get("etag"), v.get("written_at"), v.get("writer"), v.get("writer_id"),
-                "deleted" if v.get("deleted") is True else "") for v in versions if isinstance(v, dict)])
+    out.table(("VERSION", "ETAG", "WRITTEN_AT", "DELETED", "WRITER_ID", "WRITER"),
+              [(v.get("version"), v.get("etag"), v.get("written_at"), "deleted" if v.get("deleted") is True else "",
+                v.get("writer_id"), v.get("writer")) for v in versions])
     if data.get("next") is not None:
         out.err(f"older versions follow; --limit {args.limit} stopped the list")
     return 0
@@ -906,7 +1149,7 @@ def cmd_restore_version(args: argparse.Namespace, client: Client, out: Output) -
     current = newest_version(client, path)
     if current is None:
         raise Fail("not_found", f"{clean(path)} has no versions")
-    if int(current.get("version", 0)) == number:
+    if version_of(current) == number:
         return done(args, out, current, f"version {number} is already the newest version of {clean(path)}; "
                                         "nothing was written")
     old = read_document(client, path, number)
@@ -924,12 +1167,11 @@ def cmd_whoami(args: argparse.Namespace, client: Client, out: Output) -> int:
     data = client.request("GET", "whoami").data
     if args.json:
         return done(args, out, data)
-    scopes = data.get("scopes") if isinstance(data.get("scopes"), list) else []
     out.out(f"server: {client.profile.scheme}://{clean(client.profile.host)}:{client.profile.port}"
             f"{clean(client.profile.base)} ({client.profile.name})")
     out.out(f"id: {clean(data.get('id'))}")
     out.out(f"label: {clean(data.get('label'))}")
-    out.out("scopes: " + " ".join(clean(s) for s in scopes))
+    out.out("scopes: " + scopes_text(data, " "))
     out.out(f"expires: {clean(data.get('expires'))}")
     return 0
 
@@ -938,14 +1180,21 @@ def cmd_whoami(args: argparse.Namespace, client: Client, out: Output) -> int:
 
 class Parser(argparse.ArgumentParser):
     """argparse, with its errors raised as a usage failure instead of printed and exited, so that they go through
-    the same output as everything else."""
+    the same output as everything else, and with no abbreviated options."""
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        kwargs.setdefault("allow_abbrev", False)
+        super().__init__(*args, **kwargs)
 
     def error(self, message: str) -> Any:     # type: ignore[override]
         raise Fail("usage", f"{clean(message)}\n{self.format_usage().rstrip()}")
 
 
+ONCE = ("--server", "--timeout")
+
+
 def _common(p: argparse.ArgumentParser, default: Any) -> None:
-    """The options every command takes, before or after its name."""
+    """The options every command takes, before or after its name (and, for collections and tokens, its action)."""
     p.add_argument("--server", metavar="NAME", default=default,
                    help="the server profile of the config file to use (the token comes with it)")
     p.add_argument("--json", action="store_true", default=default,
@@ -967,15 +1216,18 @@ def build_parser() -> Parser:
         p.set_defaults(handler=handler)
         return p
 
-    col = sub.add_parser("collections", help="create, drop, undrop or list collections (admin)")
-    col_sub = col.add_subparsers(dest="action", metavar="ACTION", required=True, parser_class=Parser)
+    def group(name: str, help_text: str) -> Any:
+        g = sub.add_parser(name, help=help_text, description=help_text, formatter_class=fmt)
+        _common(g, argparse.SUPPRESS)
+        return g.add_subparsers(dest="action", metavar="ACTION", required=True, parser_class=Parser)
+
+    col_sub = group("collections", "create, drop, undrop or list collections (admin)")
     leaf(col_sub, "create", cmd_collections_create, "create a collection").add_argument("path")
     leaf(col_sub, "drop", cmd_collections_drop, "drop a collection (its history is kept)").add_argument("path")
     leaf(col_sub, "undrop", cmd_collections_undrop, "bring a dropped collection back").add_argument("path")
     leaf(col_sub, "ls", cmd_collections_ls, "list the collections, dropped ones included")
 
-    tok = sub.add_parser("tokens", help="mint, list or revoke tokens (admin, or a mint token)")
-    tok_sub = tok.add_subparsers(dest="action", metavar="ACTION", required=True, parser_class=Parser)
+    tok_sub = group("tokens", "mint, list or revoke tokens (admin, or a mint token)")
     p = leaf(tok_sub, "mint", cmd_tokens_mint, "mint a token: its secret alone goes to standard output, once; "
                                                "the rest to standard error")
     p.add_argument("--label", required=True, help="the token's label (not verified: its id identifies it)")
@@ -1025,17 +1277,21 @@ def build_parser() -> Parser:
     return parser
 
 
-def refuse_token_arguments(argv: Sequence[str]) -> None:
-    """A token typed on the command line is already in the shell's history: refuse it, without repeating it."""
+def check_arguments(argv: Sequence[str]) -> None:
+    """Before parsing: a token typed on the command line is already in the shell's history, so it is refused without
+    being repeated, as is any --token option; and --server and --timeout may each be given once."""
     for arg in argv:
-        if _LOOKS_LIKE_TOKEN.search(arg) or arg == "--token" or arg.startswith("--token="):
+        if _ANY_TOKEN.search(arg) or arg == "--token" or arg.startswith("--token="):
             raise Fail("usage", "coffer takes no token on the command line (arguments are visible to other users "
                                 "and stay in the shell's history): put it in ~/.config/coffer/config or "
-                                "COFFER_TOKEN, and consider revoking a token that was typed")
+                                "COFFER_TOKEN, and revoke a token that was typed")
+    for option in ONCE:
+        if sum(1 for a in argv if a == option or a.startswith(option + "=")) > 1:
+            raise Fail("usage", f"{option} is given more than once")
 
 
 def run(argv: Sequence[str], out: Output, environ: Dict[str, str]) -> int:
-    refuse_token_arguments(argv)
+    check_arguments(argv)
     args = build_parser().parse_args(list(argv))
     for name in ("server", "json", "timeout"):
         if not hasattr(args, name):
@@ -1050,7 +1306,9 @@ def run(argv: Sequence[str], out: Output, environ: Dict[str, str]) -> int:
     if profile.plain_http:
         out.err(f"coffer: warning: sending the token without TLS to {clean(profile.host)} (plain_http in "
                 f"{profile.name}); this is safe only when the network path is otherwise encrypted")
-    return args.handler(args, Client(profile, out), out)
+    code = args.handler(args, Client(profile, out), out)
+    out.finish()
+    return code
 
 
 def where_raised(exc: BaseException) -> str:
@@ -1070,26 +1328,37 @@ def main(argv: Optional[Sequence[str]] = None, environ: Optional[Dict[str, str]]
     try:
         code = run(sys.argv[1:] if argv is None else argv, out, dict(os.environ) if environ is None else environ)
     except Fail as e:
+        out.discard()
         out.err("coffer: " + e.message)
         for line in e.lines:
             out.err("  " + line)
         code = e.code
     except KeyboardInterrupt:
+        out.discard()
         out.err("coffer: interrupted")
-        code = 130
-    except BrokenPipeError:
-        # Standard output is a closed pipe (coffer history ... | head): point it at nothing, so that the
-        # interpreter's last flush cannot fail with a traceback.
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        code = EXIT["interrupted"]
+    except BrokenPipeError:              # standard output is a closed pipe (coffer history ... | head)
+        out.stdout_broken = True
         code = 0
     except SystemExit as e:              # --help prints and exits 0 through argparse
         code = e.code if isinstance(e.code, int) else 0
     except BaseException as e:           # a bug: its type and line, never its message (it could hold anything)
+        out.discard()
         out.err(f"coffer: internal error: {type(e).__name__} at {where_raised(e)}; this is a bug in coffer, "
                 "please report this line")
         code = EXIT["bug"]
     if out.redacted:
-        out.err("coffer: the output held the token in use; it was shown as [token]")
+        try:
+            out.err("coffer: a token in the server's text was shown as [token]")
+        except OSError:
+            pass
+    if out.stdout_broken and stdout is None:
+        # Point standard output at nothing, so that the interpreter's last flush of what could not be written
+        # cannot fail with a traceback or change the exit code.
+        try:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        except (OSError, ValueError):
+            pass
     return code
 
 

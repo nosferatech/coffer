@@ -276,16 +276,31 @@ The address and the token come from `~/.config/coffer/config`, a JSON file of na
 }
 ```
 
-- The tool refuses the file unless it is yours and private: `chmod 600 ~/.config/coffer/config`.
+- The tool refuses the file unless it is a regular file of yours that nobody else can read or change. Create it
+  private from the start, rather than writing it and then running `chmod`, which leaves a moment when it is
+  readable (and an editor's backup copy beside it may keep the wider mode):
+
+  ```sh
+  mkdir -m 700 -p ~/.config/coffer
+  (umask 077 && "${EDITOR:-vi}" ~/.config/coffer/config)
+  ```
 - `--server NAME` picks a profile; otherwise the pair `COFFER_URL` and `COFFER_TOKEN` is used when set (both are
   needed: an address and a token always come from the same place); otherwise the file's `default`. Admin commands
   (`collections`, and minting admin or `mint` tokens) go to the admin instance: `coffer --server admin collections ls`.
 - A profile may also hold `timeout` (seconds for a whole request, 30 by default; `--timeout` overrides it),
-  `ca_file` and `plain_http`.
+  `ca_file` and `plain_http`. The options `--server`, `--json` and `--timeout` go before the command, after it, or
+  between `collections` or `tokens` and its action; `--server` and `--timeout` may each be given once.
 - **There is no option to pass a token on the command line**: arguments are visible to other users in the process
-  list and stay in your shell's history. The tool never prints the token, in any output or error.
-- **TLS is always verified.** For an instance whose certificate comes from a private authority, set `ca_file` to
-  that authority's certificate (PEM): it adds a trusted authority and never turns verification off.
+  list and stay in your shell's history. The tool never prints the token, in any output or error: if an answer
+  holds the token in use (a document someone stored it in, say), nothing is printed and the tool exits 6; revoke
+  that token.
+- **TLS is always verified**, against the system's authorities. For an instance whose certificate comes from a
+  private authority, set `ca_file` to the absolute path of that authority's certificate (PEM): it is then the only
+  authority trusted for that server, and verification is never turned off. No environment variable changes what is
+  trusted (`SSL_CERT_FILE` and `SSL_CERT_DIR` are ignored), and `SSLKEYLOGFILE` is ignored too: the tool writes no
+  file.
+- **Every request ends within its timeout**, whatever it is waiting on: the name lookup, the connection, the TLS
+  handshake or a slow answer.
 - **Plain `http://` is refused except to loopback** (`localhost`, `127.0.0.1`, `::1`), so a token cannot cross a
   network in the clear by mistake. The one exception is a profile with `"plain_http": true`, meant for an admin
   instance on a private address reached over a network that is already encrypted, such as a VPN. On every run
@@ -327,12 +342,14 @@ coffer restore-version games/sheets/alice 7
 
 | Code | Name | Meaning |
 | --- | --- | --- |
-| 0 | `ok` | success |
+| 0 | `ok` | success (also when standard output closes early, as in coffer history | head) |
 | 1 | `bug` | the tool itself failed (a bug: please report the type and line it prints) |
 | 2 | `usage` | a usage error: the arguments, or a path, scope or file checked before sending |
 | 3 | `config` | a configuration error: no or bad configuration, a file others can read, a refused address |
-| 4 | `unreachable` | could not reach the server: connection, name lookup, TLS, or no answer in time |
-| 5 | `bad_answer` | the answer is not usable: a redirect, not JSON, or an unexpected status (500 included) |
+| 4 | `unreachable` | could not reach the server: name lookup, connection, TLS, or no whole answer in time |
+| 5 | `bad_answer` | the answer is not usable: a redirect, not JSON, malformed, or an unexpected status |
+| 6 | `token_in_output` | the answer holds the token in use, so nothing was printed (revoke a stored token) |
+| 7 | `secret_not_shown` | a token was minted but its secret could not be written: revoke it (id on stderr) |
 | 10 | `bad_request` | the server refused the request as malformed (400, 411, 428) |
 | 11 | `unauthorized` | the token is missing, unknown, revoked or expired (401) |
 | 12 | `forbidden` | the token may not do this, or the instance does not serve admin (403) |
@@ -343,6 +360,7 @@ coffer restore-version games/sheets/alice 7
 | 17 | `rate_limited` | too many writes; the message says how many seconds to wait (429) |
 | 18 | `database_full` | the database is full until an admin makes room (507) |
 | 19 | `unavailable` | the service is busy or its database unavailable; try again (503, 408) |
+| 130 | `interrupted` | interrupted (Ctrl-C) |
 
 ### Testing the tool
 
@@ -372,7 +390,8 @@ bash ci/setup.sh     # installs requirements.txt into the current Python, and Po
 bash ci/check.sh     # the whole check; ends with "check: OK" or "check: FAILED"
 ```
 
-Run them inside a virtualenv (`python` must be the one with the packages). The tests start their own throwaway
+Run them inside a virtualenv (`python`, or `python3` where there is no `python`, must be the one with the
+packages). The tests start their own throwaway
 Postgres cluster in a temporary folder and remove it at the end. They need the server binaries (`initdb`, `pg_ctl`,
 `postgres`, `psql`) from one install: set `PG_BIN` to their folder, or have Homebrew's `postgresql@18` or
 `/usr/lib/postgresql/<version>/bin`. Each test gets its own database; the service under test runs on a free port and

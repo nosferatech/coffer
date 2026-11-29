@@ -4,13 +4,18 @@ import io
 import json
 import os
 import re
+import shutil
+import socket
+import ssl
 import stat
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timezone
 from unittest import mock
 
-from cli_support import ROOT, fake_token, load_tool
+from cli_support import FakeServer, ROOT, SilentServer, fake_token, json_answer, load_tool, self_signed_cert
 
 cli = load_tool()
 
@@ -25,7 +30,8 @@ def runs(fn, *args):
 
 
 UNSAFE = ["\x1b[2J", "\x07", "\r", "\n", "\x7f", "\x9b31m", "\u202e", "\u200b", "\u2028", "\u2029", "\ufeff",
-          "\ue000", "\U000e0041"]
+          "\ue000", "\U000e0041", "\u3164", "\u115f", "\ufe0f", "\u034f", "\u2800", "\u00a0", "\u3000",
+          "\U0001bca0"]
 
 
 class EscapeTest(unittest.TestCase):
@@ -169,7 +175,7 @@ class AddressTest(unittest.TestCase):
                     "http://LOCALHOST"):
             with self.subTest(url=url):
                 self.assertEqual(cli.parse_url(url, False, "x")[0], "http")
-        for url in ("http://example.org", "http://10.0.0.5:8081", "http://192.168.1.2", "http://[fd00::1]",
+        for url in ("http://example.org", "http://192.0.2.5:8081", "http://198.51.100.2", "http://[2001:db8::1]",
                     "http://localhost.example.org", "http://127.0.0.1.example.org", "http://0.0.0.0"):
             with self.subTest(url=url):
                 code, message = runs(cli.parse_url, url, False, "x")
@@ -177,7 +183,7 @@ class AddressTest(unittest.TestCase):
                 self.assertIn("without TLS", message)
 
     def test_plain_http_allows_http_and_refuses_https(self):
-        self.assertEqual(cli.parse_url("http://10.0.0.5:8081", True, "x"), ("http", "10.0.0.5", 8081, ""))
+        self.assertEqual(cli.parse_url("http://192.0.2.5:8081", True, "x"), ("http", "192.0.2.5", 8081, ""))
         code, message = runs(cli.parse_url, "https://example.org", True, "x")
         self.assertEqual(code, "config")
         self.assertIn("plain_http", message)
@@ -185,7 +191,7 @@ class AddressTest(unittest.TestCase):
     def test_other_malformed_addresses(self):
         for url in ("ftp://example.org", "example.org", "https://", "https://user:pw@example.org",
                     "https://user@example.org", "https://example.org/?x=1", "https://example.org/#f",
-                    "https://example.org:99999", "https://example.org/a b"):
+                    "https://example.org:99999", "https://example.org/a b", "https://example.org:0"):
             with self.subTest(url=url):
                 code, message = runs(cli.parse_url, url, False, "x")
                 self.assertEqual(code, "config")
@@ -202,9 +208,10 @@ class ConfigTest(unittest.TestCase):
         self.admin, self.public = fake_token("a"), fake_token("p")
 
     def write(self, data, mode=0o600):
-        with open(self.path, "w") as f:
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        os.fchmod(fd, mode)
+        with os.fdopen(fd, "w") as f:
             f.write(data if isinstance(data, str) else json.dumps(data))
-        os.chmod(self.path, mode)
 
     def two(self, **extra):
         servers = {"public": {"url": "https://coffer.example.org", "token": self.public},
@@ -235,12 +242,12 @@ class ConfigTest(unittest.TestCase):
 
     def test_the_environment_never_has_plain_http(self):
         self.write(self.two(plain_http=True))
-        env = {"COFFER_URL": "http://10.0.0.5:8081", "COFFER_TOKEN": fake_token("e")}
+        env = {"COFFER_URL": "http://192.0.2.5:8081", "COFFER_TOKEN": fake_token("e")}
         self.assertEqual(runs(self.load, None, env)[0], "config")
 
     def test_plain_http_in_a_profile(self):
         data = self.two()
-        data["servers"]["admin"]["url"] = "http://10.0.0.5:8081"
+        data["servers"]["admin"]["url"] = "http://192.0.2.5:8081"
         self.write(data)
         self.assertEqual(runs(self.load, "admin")[0], "config")
         data["servers"]["admin"]["plain_http"] = True
@@ -308,6 +315,53 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual(code, "config")
         self.assertIn("COFFER_URL and COFFER_TOKEN", message)
 
+    def test_a_name_from_the_file_is_never_quoted(self):
+        # A token pasted into "default" by mistake must not come back in the message.
+        self.write({"default": self.public, "servers": {"public": {"url": "https://x.example.org",
+                                                                   "token": self.admin}}})
+        code, message = runs(self.load)
+        self.assertEqual(code, "config")
+        self.assertNotIn(self.public, message)
+        self.assertIn('"default"', message)
+
+    def test_a_token_from_the_environment_must_have_the_form(self):
+        for bad in (fake_token("e")[:-1], fake_token("e") + "\r\nX-Injected: 1", "Bearer " + fake_token("e"),
+                    fake_token("e").replace("e", "!", 1)):
+            with self.subTest(bad=bad[-12:]):
+                code, message = runs(self.load, None, {"COFFER_URL": "https://x.example.org", "COFFER_TOKEN": bad})
+                self.assertEqual(code, "config")
+                self.assertIn("not a Coffer token", message)
+                self.assertNotIn(fake_token("e")[7:30], message)
+        self.assertEqual(self.load(environ={"COFFER_URL": "https://x.example.org",
+                                            "COFFER_TOKEN": fake_token("e")}).token, fake_token("e"))
+
+    def test_a_config_path_that_is_not_a_regular_file(self):
+        os.mkdir(self.path)
+        code, message = runs(self.load)
+        self.assertEqual(code, "config")
+        self.assertIn("not a regular file", message)
+
+    def test_a_config_that_is_a_named_pipe_does_not_hang(self):
+        os.mkfifo(self.path, 0o600)
+        started = time.monotonic()
+        code, message = runs(self.load)       # a blocking open would never return: nothing writes to the pipe
+        self.assertEqual(code, "config")
+        self.assertIn("not a regular file", message)
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_ca_file_must_be_absolute(self):
+        for given, ok in (("ca.pem", False), ("./ca.pem", False), ("certs/ca.pem", False),
+                          ("/etc/coffer/ca.pem", True), ("~/ca.pem", True)):
+            with self.subTest(given=given):
+                self.write({"default": "s", "servers": {"s": {"url": "https://x.example.org", "token": self.public,
+                                                              "ca_file": given}}})
+                if ok:
+                    self.assertTrue(os.path.isabs(self.load().ca_file))
+                else:
+                    code, message = runs(self.load)
+                    self.assertEqual(code, "config")
+                    self.assertIn("absolute path", message)
+
 
 class ExitCodeTest(unittest.TestCase):
     """§9: the exit codes are listed in the help and in the README, and both lists are the code's own."""
@@ -360,13 +414,14 @@ class InternalErrorTest(unittest.TestCase):
 
     def test_the_line_named_is_where_it_was_raised(self):
         try:
-            cli.check_number(None, "x")      # a TypeError inside the tool
+            cli.dump(object())               # a TypeError inside the tool
         except TypeError as e:
             self.assertRegex(cli.where_raised(e), r"^coffer line \d+$")
 
     def test_token_typed_on_the_command_line_is_refused_and_not_repeated(self):
         token = fake_token("t")
-        for argv in (["whoami", "--token", token], ["--token=" + token, "whoami"], ["get", token]):
+        for argv in (["whoami", "--token", token], ["--token=" + token, "whoami"], ["get", token],
+                     ["tokens", "mint", "--label=" + token, "--scope", "read:a"]):
             with self.subTest(argv=argv[0]):
                 out, err = io.BytesIO(), io.BytesIO()
                 self.assertEqual(cli.main(argv, {}, out, err), 2)
@@ -374,30 +429,329 @@ class InternalErrorTest(unittest.TestCase):
                 self.assertNotIn(token, shown)
                 self.assertIn("no token on the command line", shown)
 
+    def test_only_the_exact_form_of_a_token_is_refused(self):
+        for argv in (["tokens", "mint", "--label", "coffer_migration_service_account", "--scope", "read:a"],
+                     ["tokens", "mint", "--label", "x" + fake_token("t"), "--scope", "read:a"],
+                     ["tokens", "mint", "--label", fake_token("t") + "x", "--scope", "read:a"]):
+            with self.subTest(label=argv[3][:20]):
+                cli.check_arguments(argv)
+
+
+class ArgumentPlacementTest(unittest.TestCase):
+    """§9: options go before the command, after it, or between collections or tokens and the action; --server and
+    --timeout may each be given once."""
+
+    def parse(self, argv):
+        cli.check_arguments(argv)
+        return cli.build_parser().parse_args(argv)
+
+    def test_options_in_every_place(self):
+        for argv in (["--json", "collections", "ls"], ["collections", "--json", "ls"], ["collections", "ls", "--json"],
+                     ["--server", "a", "tokens", "ls"], ["tokens", "--server", "a", "ls"],
+                     ["tokens", "ls", "--server", "a"], ["whoami", "--timeout", "3"]):
+            with self.subTest(argv=argv):
+                args = self.parse(argv)
+                self.assertTrue(getattr(args, "json", None) or getattr(args, "server", None) == "a"
+                                or getattr(args, "timeout", None) == 3)
+
+    def test_a_repeated_server_or_timeout_is_refused(self):
+        for argv in (["--server", "a", "whoami", "--server", "b"], ["--server=a", "tokens", "--server", "b", "ls"],
+                     ["--timeout", "1", "whoami", "--timeout=2"]):
+            with self.subTest(argv=argv):
+                self.assertIn("more than once", runs(self.parse, argv)[1])
+
+    def test_an_abbreviated_option_is_not_taken(self):
+        self.assertEqual(runs(self.parse, ["--serv", "a", "whoami"])[0], "usage")
+
 
 class OutputTest(unittest.TestCase):
-    """§9: the token in use is replaced wherever it would appear, and a minted secret goes alone to stdout once."""
+    """§9: standard output is the server's value or nothing; standard error never shows a token."""
 
-    def test_the_known_secrets_are_replaced(self):
+    def test_standard_output_waits_and_is_written_whole(self):
+        out, err = io.BytesIO(), io.BytesIO()
+        o = cli.Output(out, err)
+        o.out("one")
+        o.out("two")
+        self.assertEqual(out.getvalue(), b"")
+        o.finish()
+        self.assertEqual(out.getvalue(), b"one\ntwo\n")
+
+    def test_standard_output_holding_the_token_in_use_is_not_written(self):
         out, err = io.BytesIO(), io.BytesIO()
         o = cli.Output(out, err)
         token = fake_token("q")
         o.hide(token)
-        o.out("a " + token + " b")
-        o.err(token)
-        self.assertEqual(out.getvalue(), b"a [token] b\n")
-        self.assertEqual(err.getvalue(), b"[token]\n")
+        o.out("a line")
+        o.out('{"stored": "' + token + '"}')
+        code, message = runs(o.finish)
+        self.assertEqual(code, "token_in_output")
+        self.assertIn("revoke", message)
+        self.assertEqual(out.getvalue(), b"")
+        other = fake_token("o")            # another token in a document is the document's value: printed as it is
+        o.out('{"stored": "' + other + '"}')
+        o.finish()
+        self.assertEqual(out.getvalue(), ('{"stored": "' + other + '"}\n').encode())
+
+    def test_standard_error_replaces_every_token(self):
+        out, err = io.BytesIO(), io.BytesIO()
+        o = cli.Output(out, err)
+        token, other = fake_token("q"), fake_token("o")
+        o.hide(token)
+        o.err("a " + token + " b " + other + " c coffer_migration_service_account")
+        self.assertEqual(err.getvalue(), b"a [token] b [token] c coffer_migration_service_account\n")
         self.assertTrue(o.redacted)
 
     def test_a_new_secret_once_on_stdout_then_hidden(self):
         out, err = io.BytesIO(), io.BytesIO()
         o = cli.Output(out, err)
         secret = fake_token("n")
-        o.new_secret(secret)
+        o.new_secret(secret, "0123456789abcdef")
         o.err("the secret was " + secret)
-        o.out(secret)
-        self.assertEqual(out.getvalue(), (secret + "\n[token]\n").encode())
+        self.assertEqual(out.getvalue(), (secret + "\n").encode())
         self.assertNotIn(secret.encode(), err.getvalue())
+        o.out(secret)
+        self.assertEqual(runs(o.finish)[0], "token_in_output")
+
+    def test_a_new_secret_that_cannot_be_written_says_to_revoke_it(self):
+        class Closed(io.BytesIO):
+            def write(self, b):
+                raise BrokenPipeError(32, "Broken pipe")
+        o = cli.Output(Closed(), io.BytesIO())
+        code, message = runs(o.new_secret, fake_token("n"), "0123456789abcdef")
+        self.assertEqual(code, "secret_not_shown")
+        self.assertIn("coffer tokens revoke 0123456789abcdef", message)
+
+    def test_tables_put_free_text_last_and_keep_spaces_in_their_cell(self):
+        out = io.BytesIO()
+        o = cli.Output(out, io.BytesIO())
+        o.table(("A", "B", "LABEL"), [("x y", "admin", "free text   admin")])
+        o.finish()
+        row = out.getvalue().decode().splitlines()[1]
+        self.assertEqual(row.split(), ["x\\u0020y", "admin", "free", "text", "admin"])
+
+
+class InstantTest(unittest.TestCase):
+    """§9: the expiry the server set is compared with the one asked for as moments, not as text."""
+
+    def test_the_same_moment_written_two_ways(self):
+        self.assertEqual(cli.instant("2030-01-01T01:00:00+01:00"), cli.instant("2030-01-01T00:00:00Z"))
+        self.assertEqual(cli.instant("2030-01-01T00:00:00.000Z"), cli.instant("2030-01-01T00:00:00Z"))
+        self.assertLess(cli.instant("2029-12-31T23:59:59Z"), cli.instant("2030-01-01T00:00:00Z"))
+        for bad in (None, 5, "2030-01-01", "2030-02-30T00:00:00Z", "2030-01-01T00:00:00+01:99"):
+            self.assertIsNone(cli.instant(bad))
+
+
+class TlsContextTest(unittest.TestCase):
+    """§9 (care point 2): the TLS context verifies, writes no key log and reads no trust from the environment."""
+
+    def test_it_verifies_and_reads_nothing_from_the_environment(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        keylog = os.path.join(folder, "keys.log")
+        cert, _ = self_signed_cert(folder)
+        with mock.patch.dict(os.environ, {"SSLKEYLOGFILE": keylog, "SSL_CERT_FILE": cert, "SSL_CERT_DIR": folder}):
+            ctx = cli.tls_context(None)
+            only = cli.tls_context(cert)
+        self.assertEqual((ctx.verify_mode, ctx.check_hostname), (ssl.CERT_REQUIRED, True))
+        self.assertIsNone(getattr(ctx, "keylog_filename", None))
+        self.assertFalse(os.path.exists(keylog))
+        self.assertGreaterEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+        plain = cli.tls_context(None)               # built without the variables
+        self.assertEqual(ctx.cert_store_stats(), plain.cert_store_stats())    # the planted SSL_CERT_FILE was not read
+        self.assertEqual(only.cert_store_stats()["x509"], 1)                  # with ca_file, the only authority
+
+
+class DeadlineTest(unittest.TestCase):
+    """§9 (care point 2): the tool returns within its timeout, with exit code 4, whatever blocks: the name lookup,
+    the connection, the TLS handshake, an answer that drips in, or a server that accepts and never answers. The
+    bounds are wide (a 1 s timeout must end within 8 s) so that a slow machine cannot make them flake."""
+
+    BOUND = 8
+
+    def setUp(self):
+        self.release = threading.Event()
+        self.addCleanup(self.release.set)
+
+    def run_tool(self, url):
+        out, err = io.BytesIO(), io.BytesIO()
+        started = time.monotonic()
+        code = cli.main(["whoami", "--timeout", "1"], {"COFFER_URL": url, "COFFER_TOKEN": fake_token("d")}, out, err)
+        elapsed = time.monotonic() - started
+        self.assertEqual(code, 4, err.getvalue())
+        self.assertIn(b"within 1 s", err.getvalue())
+        self.assertLess(elapsed, self.BOUND)
+        return elapsed
+
+    def workers_end(self):
+        """The worker thread gives up on its own, soon after the deadline, and is not left blocked."""
+        for t in [t for t in threading.enumerate() if t.name == "coffer-request"]:
+            t.join(self.BOUND)
+            self.assertFalse(t.is_alive(), "a request's worker is still blocked after the deadline")
+
+    def test_a_name_lookup_that_hangs(self):
+        real = socket.getaddrinfo
+
+        def slow(*args, **kwargs):
+            self.release.wait(60)
+            return real(*args, **kwargs)
+        with mock.patch.object(socket, "getaddrinfo", slow):
+            self.run_tool("http://localhost:9")
+
+    def test_a_connection_that_hangs(self):
+        def hanging_connect(sock, address):
+            timeout = sock.gettimeout()             # what a dropped SYN does: wait as long as the socket allows
+            self.release.wait(60 if timeout is None else timeout)
+            raise socket.timeout("timed out")
+        with mock.patch.object(socket.socket, "connect", hanging_connect):
+            self.run_tool("http://127.0.0.1:9")
+            self.workers_end()
+
+    def test_a_tls_handshake_that_hangs(self):
+        server = SilentServer(self)
+        self.run_tool(f"https://localhost:{server.port}")
+        self.workers_end()
+
+    def test_an_answer_that_drips(self):
+        server = SilentServer(self, drip=True, interval=0.2)
+        self.run_tool(f"http://127.0.0.1:{server.port}")
+        self.workers_end()
+
+    def test_a_server_that_never_answers(self):
+        server = SilentServer(self)
+        self.run_tool(f"http://127.0.0.1:{server.port}")
+        self.workers_end()
+
+
+def in_process(argv, answer, test, env_extra=None):
+    """Run the tool in this process against a stand-in server answering `answer(request)`: (code, stdout, stderr)."""
+    server = FakeServer(test, answer)
+    env = dict({"COFFER_URL": f"http://127.0.0.1:{server.port}", "COFFER_TOKEN": fake_token("i")}, **(env_extra or {}))
+    out, err = io.BytesIO(), io.BytesIO()
+    code = cli.main(argv, env, out, err)
+    return code, out.getvalue().decode("utf-8", "replace"), err.getvalue().decode("utf-8", "replace"), server
+
+
+ENTRY = {"label": "T", "scopes": ["read:g"], "minted_by": None, "created_at": "2026-11-28T10:00:00Z",
+         "expires": None, "revoked_at": None, "active": True}
+
+
+def token(i):
+    return dict(ENTRY, id="%016x" % i)
+
+
+class HostilePagingTest(unittest.TestCase):
+    """§9: paging stops with exit 5 when the server's pages do not move on, and never holds more than asked for."""
+
+    def page(self, pages):
+        it = iter(pages)
+        return lambda req: json_answer(200, next(it, pages[-1]))
+
+    def test_a_next_that_repeats(self):
+        code, out, err, server = in_process(["tokens", "ls"], lambda req: json_answer(
+            200, {"tokens": [token(1), token(2)], "next": "%016x" % 2}), self)
+        self.assertEqual(code, 5, err)
+        self.assertIn("does not move on", err)
+        self.assertEqual(len(server.requests), 2)
+        self.assertEqual(out, "")
+
+    def test_an_empty_page_that_says_more_follow(self):
+        code, out, err, server = in_process(["history", "a/b"], lambda req: json_answer(
+            200, {"path": "a/b", "versions": [], "next": 5}), self)
+        self.assertEqual(code, 5, err)
+        self.assertIn("holds no entry", err)
+        self.assertEqual(len(server.requests), 1)
+
+    def test_a_next_that_is_not_the_last_entry(self):
+        code, out, err, _ = in_process(["tokens", "ls"], self.page([
+            {"tokens": [token(1), token(2)], "next": "%016x" % 9}]), self)
+        self.assertEqual(code, 5, err)
+
+    def test_the_ceiling_without_limit(self):
+        counter = iter(range(10 ** 6))
+
+        def endless(req):
+            a, b = next(counter), next(counter)
+            return json_answer(200, {"tokens": [token(a), token(b)], "next": "%016x" % b})
+        with mock.patch.object(cli, "MAX_ENTRIES", 7):
+            code, out, err, server = in_process(["tokens", "ls"], endless, self)
+        self.assertEqual(code, 5, err)
+        self.assertIn("more than 7 entries", err)
+        self.assertLessEqual(len(server.requests), 4)
+
+    def test_more_entries_than_asked_are_cut_to_the_limit(self):
+        code, out, err, server = in_process(["tokens", "ls", "--json", "--limit", "3"], lambda req: json_answer(
+            200, {"tokens": [token(i) for i in range(50)], "next": None}), self)
+        self.assertEqual(code, 0, err)
+        data = json.loads(out)
+        self.assertEqual([t["id"] for t in data["tokens"]], ["%016x" % i for i in range(3)])
+        self.assertEqual(data["next"], "%016x" % 2)
+        self.assertEqual(len(server.requests), 1)
+
+
+class MalformedAnswerTest(unittest.TestCase):
+    """§9: an answer the tool cannot use is exit 5 (or the service's refusal), never reported as a bug in the tool.
+    Every command meets every malformed answer here."""
+
+    def setUp(self):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, True)
+        self.doc = os.path.join(folder, "d.json")
+        with open(self.doc, "w") as f:
+            f.write("{}")
+
+    def commands(self):
+        return [["whoami"], ["collections", "ls"], ["collections", "create", "a"], ["collections", "drop", "a"],
+                ["collections", "undrop", "a"], ["tokens", "ls"], ["tokens", "mint", "--label", "x", "--scope", "read:a"],
+                ["tokens", "revoke", "0123456789abcdef"], ["ls", "a"], ["ls", "a", "--deleted"], ["get", "a/b"],
+                ["get", "a/b", "--meta"], ["get", "a/b", "--version", "2"], ["put", "a/b", self.doc, "--force"],
+                ["put", "a/b", self.doc, "--create"], ["rm", "a/b", "--if-match", "1-aaaaaaaa"],
+                ["history", "a/b"], ["restore-version", "a/b", "1"], ["whoami", "--json"], ["tokens", "ls", "--json"],
+                ["history", "a/b", "--json"], ["ls", "a", "--json"]]
+
+    ANSWERS = [
+        (200, "{}"), (200, '{"versions": 5, "next": 1}'), (200, '{"versions": [1, "x", null], "next": null}'),
+        (200, '{"versions": [{"version": "x", "etag": 5}], "next": null}'),
+        (200, '{"versions": [{"version": 1e400, "etag": "1-aaaaaaaa"}], "next": null}'),
+        (200, '{"versions": [{"version": 1, "etag": "1-aaaaaaaa"}], "next": "zz"}'),
+        (200, '{"tokens": [{"id": 5}], "next": 7}'), (200, '{"tokens": {"a": 1}, "next": null}'),
+        (200, '{"documents": "x"}'), (200, '{"documents": [{"path": {"a": [1]}, "version": [], "deleted": "yes"}]}'),
+        (200, '{"collections": 7}'), (200, '{"collections": [{"path": 5, "created_at": null, "dropped_at": {"x": 1}}]}'),
+        (200, '{"id": [1], "label": {"a": 2}, "scopes": "admin", "expires": 5}'),
+        (201, '{"token": 7}'), (201, '{"token": "coffer_' + "z" * 43 + '", "id": {"x": 1}, "expires": [1]}'),
+        (200, '{"body": 5, "version": "1"}'), (200, '{"path": "a/b", "version": 1, "etag": 7, "deleted": "no"}'),
+        (200, '{"path": "a/b", "version": 1, "etag": "1-aaaaaaaa", "body": {"n": ' + "9" * 5000 + '}}'),
+        (200, '{"label": "' + "a" * 300000 + '"}'),
+        (200, '{"a": 1, "a": 2}'), (200, "[" * 900 + "]" * 900), (200, '{"x":' * 900 + "1" + "}" * 900),
+        (404, '{"error": "deleted", "version": {"a": 1}, "message": 5}'),
+        (412, '{"error": "version_conflict", "current": 7}'),
+        (412, '{"error": "version_conflict", "current": {"path": [1], "version": {"x": null}}}'),
+        (429, '{"error": "too_many_writes", "message": 5}'), (409, '{"error": "collection_clash", "collection": [1]}'),
+        (404, '{"error": 5, "message": "x"}'), (302, "{}"), (200, '"text"'), (200, "nope"), (204, ""),
+        (500, '{"error": "internal", "message": "m"}'), (418, '{"error": "teapot", "message": "m"}'),
+    ]
+
+    def test_no_malformed_answer_is_called_a_bug(self):
+        holder = {}
+        server = FakeServer(self, lambda req: (holder["status"], {"Content-Type": "application/json",
+                                                                  "Retry-After": "soon"}, holder["body"]))
+        env = {"COFFER_URL": f"http://127.0.0.1:{server.port}", "COFFER_TOKEN": fake_token("i")}
+        for status, body in self.ANSWERS:
+            holder["status"], holder["body"] = status, body.encode()
+            for argv in self.commands():
+                with self.subTest(answer=body[:40], status=status, argv=argv):
+                    out, err = io.BytesIO(), io.BytesIO()
+                    code = cli.main(argv, env, out, err)
+                    self.assertNotEqual(code, 1, err.getvalue()[-300:])
+                    self.assertNotIn(b"internal error", err.getvalue())
+
+    def test_the_named_cases_are_unusable_answers(self):
+        for status, body, argv in [(200, '{"x":' * 900 + "1" + "}" * 900, ["whoami"]),
+                                   (200, '{"versions": [{"version": "x", "etag": "1-aaaaaaaa"}], "next": null}',
+                                    ["restore-version", "a/b", "1"]),
+                                   (200, '{"id": "a", "id": "b"}', ["whoami"])]:
+            with self.subTest(argv=argv):
+                code, out, err, _ = in_process(argv, lambda req, s=status, b=body: (s, {}, b.encode()), self)
+                self.assertEqual(code, 5, err)
 
 
 if __name__ == "__main__":

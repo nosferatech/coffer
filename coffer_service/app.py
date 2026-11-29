@@ -56,6 +56,7 @@ class Response:
     status: int
     body: Dict[str, Any]
     headers: Dict[str, str] = field(default_factory=dict)
+    raw: Optional[bytes] = None   # the body already encoded, sent as it is (a listing, built part by part)
 
 
 @dataclass
@@ -389,22 +390,24 @@ class App:
 
     def _listing(self, conn: Any, call: Call) -> Response:
         """The collection's documents, with their bodies when `expand=1`. The whole answer is at most
-        `max_restore_bytes`, the rule of a backup (§5, §6): each document's part is encoded as it is read and counted,
-        so a listing that would pass the cap is refused with 413 `too_large` before it is all in memory."""
+        `max_restore_bytes`, the rule of a backup (§5, §6): each document's part is encoded to bytes as it is read
+        and counted, so a listing that would pass the cap is refused with 413 `too_large` before it is all in
+        memory, and the answer is joined once."""
         expand = call.query.get("expand") == "1"
         cap = self.settings.max_restore_bytes
-        total = len(store.dumps({"collection": call.path, "documents": []}).encode("utf-8"))
-        documents: List[store.RawJson] = []
+        head = store.dumps({"collection": call.path, "documents": []}).encode("utf-8")[:-2]     # without "]}"
+        total = len(head) + 2
+        parts: List[bytes] = []
         for v in store.listing(conn, call.path, include_deleted=call.query.get("deleted") == "1",
                                with_bodies=expand):
-            text = store.dumps(v.envelope(with_body=expand))
-            total += len(text.encode("utf-8")) + (1 if documents else 0)
+            part = store.dumps(v.envelope(with_body=expand)).encode("utf-8")
+            total += len(part) + (1 if parts else 0)
             if total > cap:
                 raise ApiError(413, "too_large", f"the listing is larger than {cap} bytes: "
                                + ("list without expand and read the documents one at a time" if expand
                                   else "the collection holds more than one answer may carry"))
-            documents.append(store.RawJson(text))
-        return Response(200, {"collection": call.path, "documents": documents})
+            parts.append(part)
+        return Response(200, {}, raw=b"".join([head, b",".join(parts), b"]}"]))
 
     def put_document(self, call: Call) -> Response:
         return self._write(call, call.body)

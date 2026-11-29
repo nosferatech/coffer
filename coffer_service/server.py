@@ -58,6 +58,8 @@ def log_line(method: Optional[str], trace: Trace, status: "int | str", started: 
 
 
 def encode(response: Response) -> bytes:
+    if response.raw is not None:
+        return response.raw
     return dumps(response.body).encode("utf-8")
 
 

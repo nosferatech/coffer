@@ -36,6 +36,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from typing import Any, List, Optional
 
 from .app import App, Request, Response, Trace
+from .errors import ApiError
+from .store import RawJson
 from .settings import Settings, SettingsError, load
 
 log = logging.getLogger("coffer")
@@ -55,8 +57,19 @@ def log_line(method: Optional[str], trace: Trace, status: "int | str", started: 
              int((time.monotonic() - started) * 1000))
 
 
+def _dumps(value: Any) -> str:
+    """JSON text of an answer's body. A RawJson (a document's body as Postgres returned it) goes in as it is."""
+    if isinstance(value, RawJson):
+        return value.text
+    if isinstance(value, dict):
+        return "{" + ",".join(json.dumps(str(k), ensure_ascii=False) + ":" + _dumps(v) for k, v in value.items()) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ",".join(_dumps(v) for v in value) + "]"
+    return json.dumps(value, ensure_ascii=False)
+
+
 def encode(response: Response) -> bytes:
-    return json.dumps(response.body, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return _dumps(response.body).encode("utf-8")
 
 
 def read_away(sock: socket.socket, max_bytes: int, seconds: float) -> None:
@@ -134,9 +147,22 @@ class Handler(BaseHTTPRequestHandler):
     def _serve(self) -> None:
         started = time.monotonic()
         path, _, query = self.path.partition("?")
-        response, trace = self.server.app.handle(Request(self.command, path, query, self.headers))
+        response, trace = self.server.app.handle(Request(self.command, path, query, self.headers, self.read_body))
         log_line(self.command, trace, response.status, started)     # before the answer: see the module's promises
         self._send(response)
+
+    def read_body(self, n: int) -> bytes:
+        """Exactly `n` bytes of the request's body, within the request's deadline: 408 when they do not arrive in
+        time, 400 when the client stops sending before `n`."""
+        try:
+            data = self.rfile.read(n)
+        except socket.timeout:
+            raise ApiError(408, "request_timeout", "the request did not arrive in time") from None
+        except OSError:
+            raise ApiError(400, "bad_request", "the body could not be read") from None
+        if len(data) < n:
+            raise ApiError(400, "bad_request", "the body ended before its Content-Length")
+        return data
 
     def send_error(self, code: int, message: Optional[str] = None, explain: Optional[str] = None) -> None:
         """The standard library calls this for a request it cannot parse (a bad request line, headers too long, an

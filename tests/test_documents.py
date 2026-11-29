@@ -1,0 +1,506 @@
+"""Documents and collections over HTTP (design.md §2, §4, §5): get, put, delete, listing, history, the version check
+and the collection calls. Each test runs the real service against its own database, as the service's login."""
+import http.client
+import json
+import re
+import unittest
+
+from harness import DocsTestCase
+
+ETAG = re.compile(r"^[1-9][0-9]*-[0-9a-f]{8}$")
+WHEN = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z$")
+
+
+class PutAndGetTest(DocsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.create("games/sheets")
+
+    def test_a_created_document_reads_back_in_the_envelope(self):
+        # §5: "{ "path", "version", "etag", "written_at", "writer", "body" }"; "the answer is the same shape without
+        # body"; "The etag is also sent as the HTTP ETag header".
+        status, headers, answer = self.put("games/sheets/alice", {"hp": 7}, create=True)
+        self.assertEqual(status, 201)
+        self.assertEqual(sorted(answer), ["etag", "path", "version", "writer", "written_at"])
+        self.assertEqual((answer["path"], answer["version"], answer["writer"]), ("games/sheets/alice", 1, "Operator"))
+        self.assertRegex(answer["etag"], ETAG)
+        self.assertTrue(answer["etag"].startswith("1-"))
+        self.assertRegex(answer["written_at"], WHEN)
+        self.assertEqual(headers["etag"], '"%s"' % answer["etag"])
+        status, headers, read = self.get("games/sheets/alice")
+        self.assertEqual(status, 200)
+        self.assertEqual(read, dict(answer, body={"hp": 7}))
+        self.assertEqual(headers["etag"], '"%s"' % answer["etag"])
+
+    def test_the_value_is_kept_not_the_bytes(self):
+        # §2: "Key order and white space are not preserved, and two documents are equal when their values are equal."
+        self.put("games/sheets/alice", '{  "b" : [1,  2],\n "a": {"z": 1, "y": "\\u00e9"} }', create=True)
+        self.assertEqual(self.get("games/sheets/alice")[2]["body"], {"a": {"y": "é", "z": 1}, "b": [1, 2]})
+
+    def test_numbers_keep_their_exact_decimal_value(self):
+        # The value, not a rounded float: these do not survive a trip through a binary double.
+        self.put("games/sheets/alice", '{"a": 1.00000000000000000001, "b": 123456789012345678901234567890, '
+                                       '"c": 1.7976931348623157e308}', create=True)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        conn.request("GET", "/v1/docs/games/sheets/alice", headers={"Authorization": "Bearer " + self.admin})
+        raw = conn.getresponse().read().decode()
+        conn.close()
+        self.assertIn('"a": 1.00000000000000000001', raw)
+        self.assertIn('"b": 123456789012345678901234567890', raw)
+        self.assertIn('"c": 17976931348623157' + "0" * 292, raw)
+        json.loads(raw)
+
+    def test_each_put_adds_the_next_version_and_old_ones_stay(self):
+        # §4: "A put adds the next version ... Old versions are never changed or removed"; "?version=N returns an
+        # old one".
+        etag = self.created("games/sheets/alice", {"n": 1})
+        for n in (2, 3):
+            status, _, answer = self.put("games/sheets/alice", {"n": n}, etag=etag)
+            self.assertEqual((status, answer["version"]), (200, n))
+            etag = answer["etag"]
+        for n in (1, 2, 3):
+            status, headers, read = self.get(f"games/sheets/alice?version={n}")
+            self.assertEqual((status, read["version"], read["body"]), (200, n, {"n": n}))
+        self.assertEqual(self.get("games/sheets/alice")[2]["body"], {"n": 3})
+        self.assertEqual(self.as_owner("select version, kind from versions order by version"),
+                         [(1, "put"), (2, "put"), (3, "put")])
+
+    def test_a_missing_document_or_version_is_404_not_found(self):
+        self.created("games/sheets/alice", {})
+        for path in ("games/sheets/bob", "games/sheets/alice?version=2", "games/sheets/bob?version=1"):
+            with self.subTest(path=path):
+                status, _, body = self.get(path)
+                self.assertEqual((status, body["error"]), (404, "not_found"))
+
+    def test_a_path_that_is_neither_a_collection_nor_a_document_is_404(self):
+        # §5: "a collection's path lists it, a collection's path plus one segment is a document, and anything else
+        # is 404".
+        for path in ("games", "games/sheets/alice/x", "other/alice", "games/sheets-old/alice"):
+            with self.subTest(path=path):
+                status, _, body = self.get(path)
+                self.assertEqual((status, body["error"]), (404, "not_found"))
+        for path in ("games/sheets/alice/x", "other/alice", "games/sheets-old/alice"):
+            with self.subTest(path=path):
+                status, _, body = self.put(path, {}, create=True)
+                self.assertEqual((status, body["error"]), (404, "not_found"))
+
+    def test_a_put_to_a_collections_own_path_is_404(self):
+        status, _, body = self.put("games/sheets", {}, create=True)
+        self.assertEqual((status, body["error"]), (404, "not_found"))
+
+    def test_the_writer_is_the_tokens_label(self):
+        # §4: "Each version records which token wrote it and when".
+        token_id, writer = self.make_token(["write:games/sheets/alice"], "Alice's sheet")
+        self.put("games/sheets/alice", {}, create=True, token=writer)
+        self.assertEqual(self.get("games/sheets/alice")[2]["writer"], "Alice's sheet")
+        self.assertEqual(self.as_owner("select token_id, writer from versions"), [(token_id, "Alice's sheet")])
+
+
+class VersionCheckTest(DocsTestCase):
+    """§4: "A put or delete must say which version it is based on." """
+
+    def setUp(self):
+        super().setUp()
+        self.create("games/sheets")
+
+    def assertConflict(self, answer, current):
+        status, _, body = answer
+        self.assertEqual((status, body["error"]), (412, "version_conflict"))
+        self.assertEqual(body["current"], current)
+
+    def test_a_put_with_neither_header_is_428(self):
+        status, _, body = self.put("games/sheets/alice", {})
+        self.assertEqual((status, body["error"]), (428, "precondition_required"))
+        self.created("games/sheets/alice", {"n": 1})
+        status, _, body = self.put("games/sheets/alice", {"n": 2})
+        self.assertEqual((status, body["error"]), (428, "precondition_required"))
+        self.assertEqual(self.as_owner("select count(*) from versions"), [(1,)])
+
+    def test_if_match_star_is_400(self):
+        # "If-Match: * is refused (400): a writer always names the version it means."
+        self.created("games/sheets/alice", {})
+        status, _, body = self.put("games/sheets/alice", {}, headers={"If-Match": "*"})
+        self.assertEqual((status, body["error"]), (400, "bad_request"))
+
+    def test_if_match_takes_the_etag_with_or_without_quotes_and_with_w(self):
+        # §5: "If-Match accepts the etag with or without quotes and with a W/ prefix."
+        etag = self.created("games/sheets/alice", {"n": 0})
+        for n, form in enumerate(('"{}"', "{}", 'W/"{}"', "W/{}"), start=1):
+            with self.subTest(form=form):
+                status, _, answer = self.put("games/sheets/alice", {"n": n},
+                                             headers={"If-Match": form.format(etag)})
+                self.assertEqual(status, 200, answer)
+                etag = answer["etag"]
+
+    def test_a_stale_etag_is_412_with_the_current_version_and_writes_nothing(self):
+        first = self.created("games/sheets/alice", {"n": 1})
+        status, _, second = self.put("games/sheets/alice", {"n": 2}, etag=first)
+        self.assertEqual(status, 200)
+        self.assertConflict(self.put("games/sheets/alice", {"n": 3}, etag=first),
+                            {k: second[k] for k in ("path", "version", "etag", "written_at", "writer")})
+        self.assertEqual(self.get("games/sheets/alice")[2]["body"], {"n": 2})
+        self.assertEqual(self.as_owner("select count(*) from versions"), [(2,)])
+
+    def test_the_same_number_with_another_random_part_is_412(self):
+        # §4: "A number alone can come back with different content ... the random id makes the two tell apart."
+        etag = self.created("games/sheets/alice", {})
+        other = "1-" + ("0" * 8 if etag[2:] != "0" * 8 else "1" * 8)
+        status, _, body = self.put("games/sheets/alice", {"n": 2}, etag=other)
+        self.assertEqual((status, body["error"]), (412, "version_conflict"))
+        self.assertEqual(self.put("games/sheets/alice", {"n": 2}, etag=etag)[0], 200)
+
+    def test_if_match_on_a_missing_or_deleted_document_is_412(self):
+        # "If-Match on a missing or deleted document gets 412 (with what is there now)", even with the tombstone's
+        # own etag: the put's state is judged only by this check.
+        self.assertConflict(self.put("games/sheets/alice", {}, etag="1-00000000"), None)
+        etag = self.created("games/sheets/alice", {})
+        status, _, tomb = self.delete("games/sheets/alice", etag)
+        self.assertEqual(status, 200)
+        self.assertConflict(self.put("games/sheets/alice", {}, etag=tomb["etag"]), tomb)
+        self.assertEqual(tomb["deleted"], True)
+
+    def test_if_none_match_creates_only_where_there_is_no_live_version(self):
+        # "To create a document that does not exist (or whose newest version is a tombstone), the put sends
+        # If-None-Match: *" ... "and so does If-None-Match: * on a live one" (412).
+        etag = self.created("games/sheets/alice", {"n": 1})
+        status, _, body = self.put("games/sheets/alice", {"n": 2}, create=True)
+        self.assertEqual((status, body["error"], body["current"]["etag"]), (412, "version_conflict", etag))
+        self.assertEqual(self.delete("games/sheets/alice", etag)[0], 200)
+        status, _, answer = self.put("games/sheets/alice", {"n": 3}, create=True)
+        self.assertEqual((status, answer["version"]), (201, 3))
+        self.assertEqual(self.get("games/sheets/alice")[2]["body"], {"n": 3})
+
+    def test_malformed_conditional_headers_are_400(self):
+        etag = self.created("games/sheets/alice", {})
+        for headers in ({"If-Match": f'"{etag}", "{etag}"'}, {"If-Match": "nonsense"}, {"If-Match": f'"{etag}'},
+                        {"If-Match": "0-00000000"}, {"If-Match": etag.upper() + "A"},
+                        {"If-Match": f'"{etag}"', "If-None-Match": "*"}, {"If-None-Match": f'"{etag}"'},
+                        {"If-Match": ""}):
+            with self.subTest(headers=headers):
+                status, _, body = self.put("games/sheets/alice", {"n": 1}, headers=headers)
+                self.assertEqual((status, body["error"]), (400, "bad_request"))
+        self.assertEqual(self.as_owner("select count(*) from versions"), [(1,)])
+
+
+class DeleteTest(DocsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.create("games/sheets")
+
+    def test_a_delete_adds_a_tombstone_and_a_read_is_404_deleted(self):
+        # §4: "A delete adds a tombstone version (no content)"; §5: "deleted (the newest version is a tombstone; the
+        # answer carries its version and etag)".
+        etag = self.created("games/sheets/alice", {"n": 1})
+        status, headers, tomb = self.delete("games/sheets/alice", etag)
+        self.assertEqual(status, 200)
+        self.assertEqual(sorted(tomb), ["deleted", "etag", "path", "version", "writer", "written_at"])
+        self.assertEqual((tomb["version"], tomb["deleted"]), (2, True))
+        self.assertEqual(headers["etag"], '"%s"' % tomb["etag"])
+        status, _, body = self.get("games/sheets/alice")
+        self.assertEqual((status, body["error"], body["version"], body["etag"]), (404, "deleted", 2, tomb["etag"]))
+        self.assertEqual(self.as_owner("select version, kind, body is null from versions order by version"),
+                         [(1, "put", False), (2, "delete", True)])
+
+    def test_an_old_tombstone_version_reads_as_200_deleted(self):
+        # §5: "?version=N for an old one (a tombstone version answers 200 with deleted)".
+        etag = self.created("games/sheets/alice", {})
+        tomb = self.delete("games/sheets/alice", etag)[2]
+        self.put("games/sheets/alice", {"back": True}, create=True)
+        status, _, body = self.get("games/sheets/alice?version=2")
+        self.assertEqual((status, body), (200, tomb))
+        self.assertEqual(self.get("games/sheets/alice?version=1")[2]["body"], {})
+
+    def test_a_delete_of_a_missing_or_deleted_document_is_404_before_the_version_check(self):
+        # §4: "A delete of a document that is missing or already deleted gets 404"; §5: existence (8) comes before
+        # the version check (9), so even without If-Match.
+        for etag in (None, "1-00000000"):
+            status, _, body = self.delete("games/sheets/alice", etag)
+            self.assertEqual((status, body["error"]), (404, "not_found"))
+        etag = self.created("games/sheets/alice", {})
+        tomb = self.delete("games/sheets/alice", etag)[2]
+        for etag in (None, tomb["etag"]):
+            status, _, body = self.delete("games/sheets/alice", etag)
+            self.assertEqual((status, body["error"], body["etag"]), (404, "deleted", tomb["etag"]))
+
+    def test_a_delete_names_its_version_with_if_match(self):
+        first = self.created("games/sheets/alice", {"n": 1})
+        status, _, body = self.delete("games/sheets/alice", None)
+        self.assertEqual((status, body["error"]), (428, "precondition_required"))
+        second = self.put("games/sheets/alice", {"n": 2}, etag=first)[2]["etag"]
+        status, _, body = self.delete("games/sheets/alice", first)
+        self.assertEqual((status, body["error"], body["current"]["etag"]), (412, "version_conflict", second))
+        status, _, body = self.call("DELETE", "/v1/docs/games/sheets/alice", token=self.admin,
+                                    headers={"If-None-Match": "*"})
+        self.assertEqual((status, body["error"]), (400, "bad_request"))
+        self.assertEqual(self.delete("games/sheets/alice", second)[0], 200)
+
+    def test_history_rows_are_never_changed(self):
+        # §1: "Every change is a new version, and nothing is overwritten or deleted"; the login cannot UPDATE or
+        # DELETE versions (§7), and a whole put, delete, put cycle needs neither.
+        etag = self.created("games/sheets/alice", {"n": 1})
+        before = self.as_owner("select path, version, write_id, body::text, kind, written_at, token_id, writer "
+                               "from versions")
+        etag = self.delete("games/sheets/alice", etag)[2]["etag"]
+        self.put("games/sheets/alice", {"n": 2}, create=True)
+        after = self.as_owner("select path, version, write_id, body::text, kind, written_at, token_id, writer "
+                              "from versions order by version")
+        self.assertEqual(after[:1], before)
+        self.assertEqual([r[1] for r in after], [1, 2, 3])
+
+
+class ListingTest(DocsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.create("games/sheets")
+        self.create("games/sheets-old")
+        self.etags = {name: self.created(f"games/sheets/{name}", {"name": name}) for name in ("carol", "alice", "bob")}
+        self.created("games/sheets-old/zed", {})
+        self.tomb = self.delete("games/sheets/bob", self.etags["bob"])[2]
+
+    def listing(self, query=""):
+        status, _, body = self.call("GET", "/v1/docs/games/sheets" + query, token=self.admin)
+        self.assertEqual(status, 200, body)
+        return body
+
+    def test_a_listing_gives_each_live_document_without_its_body_in_path_order(self):
+        # §5: "{"collection": "...", "documents": [...]} without bodies"; not the sibling games/sheets-old.
+        body = self.listing()
+        self.assertEqual(body["collection"], "games/sheets")
+        self.assertEqual([(d["path"], d["etag"]) for d in body["documents"]],
+                         [("games/sheets/alice", self.etags["alice"]), ("games/sheets/carol", self.etags["carol"])])
+        self.assertTrue(all(sorted(d) == ["etag", "path", "version", "writer", "written_at"]
+                            for d in body["documents"]))
+
+    def test_expand_includes_each_body(self):
+        body = self.listing("?expand=1")
+        self.assertEqual([d["body"] for d in body["documents"]], [{"name": "alice"}, {"name": "carol"}])
+        self.assertEqual(self.listing("?expand=0"), self.listing())
+
+    def test_deleted_also_lists_tombstoned_documents(self):
+        # "?deleted=1 also lists documents whose newest version is a tombstone"
+        body = self.listing("?deleted=1&expand=1")
+        self.assertEqual([d["path"] for d in body["documents"]],
+                         ["games/sheets/alice", "games/sheets/bob", "games/sheets/carol"])
+        self.assertEqual(body["documents"][1], self.tomb)
+
+    def test_the_query_is_checked(self):
+        for query in ("?expand=2", "?expand", "?deleted=yes", "?expand=1&expand=1", "?limit=5", "?version=1",
+                      "?version=0"):
+            with self.subTest(query=query):
+                status, _, body = self.call("GET", "/v1/docs/games/sheets" + query, token=self.admin)
+                self.assertEqual((status, body["error"]), (400, "bad_request"))
+        for query in ("?expand=1", "?deleted=1", "?version=x", "?version=2147483648", "?before=1"):
+            with self.subTest(query=query):
+                status, _, body = self.call("GET", "/v1/docs/games/sheets/alice" + query, token=self.admin)
+                self.assertEqual((status, body["error"]), (400, "bad_request"))
+        self.assertEqual(self.call("GET", "/v1/docs/games/sheets/alice?version=2147483647",
+                                   token=self.admin)[0], 404)
+
+
+class ExpandCapTest(DocsTestCase):
+    """§5: with expand=1, a listing whose bodies together pass max_restore_bytes is refused with 413 too_large, the
+    rule of a backup that is too large (§6)."""
+
+    extra_settings = {"max_restore_bytes": 1024}
+
+    def test_bodies_over_the_cap_are_refused_and_under_it_pass(self):
+        self.create("games/sheets")
+        self.created("games/sheets/a", {"x": "a" * 600})
+        self.assertEqual(self.call("GET", "/v1/docs/games/sheets?expand=1", token=self.admin)[0], 200)
+        self.created("games/sheets/b", {"x": "b" * 600})
+        status, _, body = self.call("GET", "/v1/docs/games/sheets?expand=1", token=self.admin)
+        self.assertEqual((status, body["error"]), (413, "too_large"))
+        self.assertEqual(self.call("GET", "/v1/docs/games/sheets", token=self.admin)[0], 200)
+        self.assertEqual(self.call("GET", "/v1/health")[0], 200)          # the pool's connection still works
+        self.assertEqual(self.get("games/sheets/b")[0], 200)
+
+
+class HistoryTest(DocsTestCase):
+    def setUp(self):
+        super().setUp()
+        self.create("games/sheets")
+        etag = self.created("games/sheets/alice", {"n": 1})
+        etag = self.put("games/sheets/alice", {"n": 2}, etag=etag)[2]["etag"]
+        self.tomb = self.delete("games/sheets/alice", etag)[2]
+
+    def history(self, path="games/sheets/alice", query=""):
+        return self.call("GET", f"/v1/history/{path}{query}", token=self.admin)
+
+    def test_history_lists_every_version_newest_first_without_bodies(self):
+        # §5: "{"path": "...", "versions": [...]}: every version without its body", including a tombstone, and it
+        # works for a deleted document (that is how one finds what to restore).
+        status, _, body = self.history()
+        self.assertEqual(status, 200)
+        self.assertEqual(body["path"], "games/sheets/alice")
+        self.assertEqual([v["version"] for v in body["versions"]], [3, 2, 1])
+        self.assertEqual(body["versions"][0], self.tomb)
+        self.assertTrue(all("body" not in v for v in body["versions"]))
+        self.assertIsNone(body["next"])
+
+    def test_history_comes_a_page_at_a_time(self):
+        body = self.history(query="?limit=2")[2]
+        self.assertEqual(([v["version"] for v in body["versions"]], body["next"]), ([3, 2], 2))
+        body = self.history(query="?limit=2&before=2")[2]
+        self.assertEqual(([v["version"] for v in body["versions"]], body["next"]), ([1], None))
+        body = self.history(query="?before=1")[2]
+        self.assertEqual((body["versions"], body["next"]), ([], None))
+        for query in ("?limit=0", "?limit=1001", "?before=0", "?expand=1"):
+            with self.subTest(query=query):
+                self.assertEqual(self.history(query=query)[0], 400)
+        self.assertEqual(self.history(query="?limit=1000")[0], 200)
+
+    def test_history_of_what_is_not_a_document_is_404(self):
+        for path in ("games/sheets/bob", "games/sheets", "games/other/x"):
+            with self.subTest(path=path):
+                status, _, body = self.history(path)
+                self.assertEqual((status, body["error"]), (404, "not_found"))
+        status, _, body = self.history("games/sheets/bob", "?before=5")
+        self.assertEqual((status, body["error"]), (404, "not_found"))
+
+
+class CollectionsTest(DocsTestCase):
+    def test_create_list_drop_and_undrop(self):
+        made = self.create("games/sheets")
+        self.assertEqual(sorted(made), ["created_at", "dropped_at", "path"])
+        self.assertEqual((made["path"], made["dropped_at"]), ("games/sheets", None))
+        self.assertRegex(made["created_at"], WHEN)
+        self.create("notes")
+        status, _, dropped = self.call("DELETE", "/v1/collections/notes", token=self.admin)
+        self.assertEqual(status, 200)
+        self.assertRegex(dropped["dropped_at"], WHEN)
+        status, _, body = self.call("GET", "/v1/collections", token=self.admin)
+        self.assertEqual((status, [c["path"] for c in body["collections"]]), (200, ["games/sheets", "notes"]))
+        self.assertEqual(body["collections"][1], dropped)
+        status, _, back = self.call("POST", "/v1/collections/notes/undrop", token=self.admin)
+        self.assertEqual((status, back), (200, dict(dropped, dropped_at=None)))
+
+    def test_a_path_that_clashes_with_another_collection_is_409(self):
+        # §2: "No collection path is a prefix of another, compared a whole segment at a time ... A dropped
+        # collection still counts"; §5: "(409)".
+        self.create("games/sheets")
+        self.create("old/notes")
+        self.drop("old/notes")
+        for path, existing in (("games/sheets", "games/sheets"), ("games", "games/sheets"),
+                               ("games/sheets/alice", "games/sheets"), ("old", "old/notes"),
+                               ("old/notes/x", "old/notes"), ("old/notes", "old/notes")):
+            with self.subTest(path=path):
+                status, _, body = self.call("POST", "/v1/collections", token=self.admin, body={"path": path})
+                self.assertEqual((status, body["error"], body["collection"]), (409, "collection_clash", existing))
+        for path in ("games/sheets-old", "games/sheet", "games/notes", "old/notes-2"):
+            with self.subTest(path=path):
+                self.create(path)
+
+    def test_a_dropped_collection_answers_collection_dropped_to_every_call(self):
+        # §4: "While a collection is dropped, every read and write of it and of its documents answers 404
+        # collection_dropped. Its history stays untouched."
+        self.create("games/sheets")
+        etag = self.created("games/sheets/alice", {"n": 1})
+        rows = self.as_owner("select * from versions")
+        self.drop("games/sheets")
+        for method, path, headers in (("GET", "/v1/docs/games/sheets/alice", {}),
+                                      ("GET", "/v1/docs/games/sheets/alice?version=1", {}),
+                                      ("GET", "/v1/docs/games/sheets", {}),
+                                      ("GET", "/v1/docs/games/sheets/nobody", {}),
+                                      ("GET", "/v1/history/games/sheets/alice", {}),
+                                      ("DELETE", "/v1/docs/games/sheets/alice", {"If-Match": etag}),
+                                      ("PUT", "/v1/docs/games/sheets/alice", {"If-Match": etag}),
+                                      ("PUT", "/v1/docs/games/sheets/bob", {"If-None-Match": "*"}),
+                                      ("DELETE", "/v1/collections/games/sheets", {})):
+            with self.subTest(method=method, path=path):
+                status, _, body = self.call(method, path, token=self.admin, headers=headers,
+                                            body={} if method == "PUT" else None)
+                self.assertEqual((status, body["error"]), (404, "collection_dropped"))
+        self.assertEqual(self.as_owner("select * from versions"), rows)
+
+    def test_undrop_brings_every_document_back_as_it_was(self):
+        # §4: "Every document is exactly as it was, with the same versions and etags. A document that was deleted
+        # before the drop stays deleted."
+        self.create("games/sheets")
+        etag = self.created("games/sheets/alice", {"n": 1})
+        bob = self.created("games/sheets/bob", {"n": 2})
+        self.delete("games/sheets/bob", bob)
+        before = self.get("games/sheets/alice")[2]
+        self.drop("games/sheets")
+        self.assertEqual(self.call("POST", "/v1/collections/games/sheets/undrop", token=self.admin)[0], 200)
+        self.assertEqual(self.get("games/sheets/alice")[2], before)
+        self.assertEqual(self.get("games/sheets/bob")[2]["error"], "deleted")
+        self.assertEqual(self.put("games/sheets/alice", {"n": 3}, etag=etag)[0], 200)
+
+    def test_drop_and_undrop_in_the_wrong_state(self):
+        # Rulings in §5: a missing collection is 404 not_found; dropping a dropped one 404 collection_dropped;
+        # undropping a live one 409 not_dropped.
+        for method, path in (("DELETE", "/v1/collections/nothing"), ("POST", "/v1/collections/nothing/undrop")):
+            status, _, body = self.call(method, path, token=self.admin)
+            self.assertEqual((status, body["error"]), (404, "not_found"))
+        self.create("games")
+        status, _, body = self.call("POST", "/v1/collections/games/undrop", token=self.admin)
+        self.assertEqual((status, body["error"]), (409, "not_dropped"))
+        self.drop("games")
+        status, _, body = self.call("DELETE", "/v1/collections/games", token=self.admin)
+        self.assertEqual((status, body["error"]), (404, "collection_dropped"))
+
+    def test_a_collection_named_undrop_is_reachable(self):
+        # The undrop address ends in /undrop; a collection whose last segment is "undrop" is still dropped and
+        # brought back by its own address.
+        self.create("x/undrop")
+        self.drop("x/undrop")
+        self.assertEqual(self.call("POST", "/v1/collections/x/undrop/undrop", token=self.admin)[0], 200)
+        status, headers, _ = self.call("GET", "/v1/collections/x/undrop", token=self.admin)
+        self.assertEqual((status, headers["allow"]), (405, "DELETE, POST"))
+
+    def test_the_create_body_is_checked(self):
+        for body in ('{"path": "games", "x": 1}', "{}", '{"path": 7}', '{"path": "Games"}', '{"path": "a/"}',
+                     "[]", "not json", '{"path": "a", "path": "b"}'):
+            with self.subTest(body=body):
+                status, _, answer = self.call("POST", "/v1/collections", token=self.admin, body=body)
+                self.assertEqual((status, answer["error"]), (400, "bad_request"))
+        self.assertEqual(self.as_owner("select count(*) from collections"), [(0,)])
+
+    def test_collection_calls_need_admin(self):
+        # §5: GET, POST /v1/collections, DELETE /v1/collections/<path> and the undrop need admin.
+        self.create("games")
+        _, writer = self.make_token(["write:games", "mint:games"])
+        for method, path, body in (("GET", "/v1/collections", None), ("POST", "/v1/collections", {"path": "x"}),
+                                   ("DELETE", "/v1/collections/games", None),
+                                   ("POST", "/v1/collections/games/undrop", None)):
+            with self.subTest(method=method, path=path):
+                status, _, answer = self.call(method, path, token=writer, body=body)
+                self.assertEqual((status, answer["error"]), (403, "forbidden"))
+        self.assertEqual(self.as_owner("select path, dropped_at from collections"), [("games", None)])
+
+
+class BodyNeverLoggedTest(DocsTestCase):
+    """§8: "The service logs one line per request ... and never a token, a document's body or a connection string." """
+
+    def test_no_body_reaches_the_log_whatever_the_answer(self):
+        self.create("games")
+        marker = "body-marker-do-not-log"
+        with self.assertLogs("coffer", level="INFO") as logs:
+            etag = self.put("games/a", {marker: marker}, create=True)[2]["etag"]
+            self.put("games/a", {marker: 1}, etag="1-00000000")                            # 412
+            self.put("games/a", '{"%s": NaN}' % marker, etag=etag)                         # 400
+            self.put("games/a", '{"%s": 1, "%s": 2}' % (marker, marker), etag=etag)         # 400
+            self.put("games/never/a", {marker: 1}, create=True)                            # 404
+            self.get("games/a")
+            self.call("GET", "/v1/docs/games?expand=1", token=self.admin)
+        lines = [r.getMessage() for r in logs.records]
+        self.assertEqual(len(lines), 7, lines)
+        self.assertNotIn(marker, "\n".join(lines))
+
+    def test_a_value_postgres_refuses_is_400_and_not_logged(self):
+        # The backstop behind the validator: were a value to reach Postgres and be refused there, the answer is 400
+        # and Postgres's message, which quotes the body, is not logged.
+        from coffer_service import values
+        self.create("games")
+        real = values.document
+        values.document = lambda raw, limit: raw.decode()                                  # the validator skipped
+        self.addCleanup(setattr, values, "document", real)
+        with self.assertLogs("coffer", level="INFO") as logs:
+            status, _, body = self.put("games/a", '{"secret-text": "\\u0000 \u0000"}', create=True)
+        self.assertEqual((status, body["error"]), (400, "bad_request"))
+        self.assertNotIn("secret-text", "\n".join(r.getMessage() for r in logs.records))
+        self.assertEqual(self.as_owner("select count(*) from versions"), [(0,)])
+
+
+if __name__ == "__main__":
+    unittest.main()

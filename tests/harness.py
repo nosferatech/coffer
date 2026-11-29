@@ -199,14 +199,21 @@ class ServiceTestCase(DbTestCase):
 
     serves_admin = True
     max_connections = 8
+    pool_size = 2
+    extra_settings: Dict[str, Any] = {}     # more settings for a test class (the limits, set small)
 
     def setUp(self) -> None:
         super().setUp()
-        self.settings = settings_module.parse({
+        self.before_start()
+        self.settings = settings_module.parse(dict({
             "database": self.service_dsn, "listen_address": "127.0.0.1", "listen_port": 0,
-            "serves_admin": self.serves_admin, "pool_size": 2, "max_connections": self.max_connections})
+            "serves_admin": self.serves_admin, "pool_size": self.pool_size,
+            "max_connections": self.max_connections}, **self.extra_settings))
         self.server = self.start(self.settings)
         self.port = self.server.server_address[1]
+
+    def before_start(self) -> None:
+        """Runs once the test's database exists and before the service connects to it."""
 
     def start(self, settings: settings_module.Settings, health_timeout: float = 10.0,
               pool_timeout: float = 10.0) -> server_module.Server:
@@ -224,16 +231,61 @@ class ServiceTestCase(DbTestCase):
         return srv
 
     def call(self, method: str, path: str, *, token: Optional[str] = None, headers: Optional[Dict[str, str]] = None,
-             port: Optional[int] = None) -> Tuple[int, Dict[str, str], Any]:
-        """(status, headers with lower-case names, parsed JSON body)."""
+             port: Optional[int] = None, body: Any = None) -> Tuple[int, Dict[str, str], Any]:
+        """(status, headers with lower-case names, parsed JSON body). `body` is bytes, a str, or a value sent as
+        JSON; http.client sends its Content-Length."""
         h = dict(headers or {})
         if token is not None:
             h["Authorization"] = "Bearer " + token
+        if body is not None and not isinstance(body, (bytes, str)):
+            body = json.dumps(body)
+        if isinstance(body, str):
+            body = body.encode("utf-8")
         conn = http.client.HTTPConnection("127.0.0.1", port or self.port, timeout=30)
         try:
-            conn.request(method, path, headers=h)
+            conn.request(method, path, body=body, headers=h)
             r = conn.getresponse()
             raw = r.read()
             return r.status, {k.lower(): v for k, v in r.getheaders()}, json.loads(raw) if raw else None
         finally:
             conn.close()
+
+
+class DocsTestCase(ServiceTestCase):
+    """A running service with an admin token, and helpers for the document and collection calls of §5."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.admin_id, self.admin = self.make_token(["admin"], "Operator")
+
+    def create(self, path: str) -> Dict[str, Any]:
+        status, _, body = self.call("POST", "/v1/collections", token=self.admin, body={"path": path})
+        assert status == 201, (status, body)
+        return body
+
+    def drop(self, path: str) -> None:
+        status, _, body = self.call("DELETE", "/v1/collections/" + path, token=self.admin)
+        assert status == 200, (status, body)
+
+    def put(self, path: str, body: Any, *, token: Optional[str] = None, etag: Optional[str] = None,
+            create: bool = False, headers: Optional[Dict[str, str]] = None) -> Tuple[int, Dict[str, str], Any]:
+        """PUT /v1/docs/<path> with If-Match: "<etag>", or If-None-Match: * when `create`."""
+        h = dict(headers or {})
+        if etag is not None:
+            h["If-Match"] = f'"{etag}"'
+        if create:
+            h["If-None-Match"] = "*"
+        return self.call("PUT", "/v1/docs/" + path, token=token or self.admin, body=body, headers=h)
+
+    def delete(self, path: str, etag: Optional[str], *, token: Optional[str] = None) -> Tuple[int, Dict[str, str], Any]:
+        h = {"If-Match": f'"{etag}"'} if etag is not None else {}
+        return self.call("DELETE", "/v1/docs/" + path, token=token or self.admin, headers=h)
+
+    def get(self, path: str, *, token: Optional[str] = None) -> Tuple[int, Dict[str, str], Any]:
+        return self.call("GET", "/v1/docs/" + path, token=token or self.admin)
+
+    def created(self, path: str, body: Any) -> str:
+        """Create the document and return its etag."""
+        status, _, answer = self.put(path, body, create=True)
+        assert status == 201, (status, answer)
+        return answer["etag"]

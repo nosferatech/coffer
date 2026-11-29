@@ -414,7 +414,7 @@ class ResetTest(ServiceTestCase):
 class UnreadBodyTest(ServiceTestCase):
     def test_a_client_that_sent_a_body_still_reads_the_whole_answer(self):
         # Closing a socket that holds unread bytes resets the connection, and a reset can throw away the answer
-        # the client has not read yet. Step 1 reads no body, so a body here is never read by the handler.
+        # the client has not read yet. Health reads no body, so a body here is never read by the handler.
         body = b"x" * 2000000
         data = b"GET /v1/health HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2000000\r\n\r\n" + body
         answer = raw_request(self.port, data)

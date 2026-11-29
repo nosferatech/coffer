@@ -16,7 +16,7 @@ from cli_support import (COFFER, FakeServer, Recorder, SilentServer, ToolRunner,
 from harness import DAY, DocsTestCase, free_port
 
 EXIT = {"usage": 2, "config": 3, "unreachable": 4, "bad_answer": 5, "token_in_output": 6, "secret_not_shown": 7,
-        "bad_request": 10, "unauthorized": 11,
+        "output_failed": 8, "bad_request": 10, "unauthorized": 11,
         "forbidden": 12, "not_found": 13, "version_conflict": 14, "collection_conflict": 15, "too_large": 16,
         "rate_limited": 17, "database_full": 18}
 
@@ -653,7 +653,7 @@ class OutputRulesTest(CliTestCase):
         for args in (["get", "games/sheets/leak"], ["get", "games/sheets/leak", "--json"]):
             ran = self.coffer(*args, expect=EXIT["token_in_output"])
             self.assertEqual(ran.out, "")
-            self.assertIn("holds the token this tool is using", ran.err)
+            self.assertIn("the token this tool is using is in the document", ran.err)
             self.assertIn("revoke", ran.err)
         self.assertIn("version: 1", self.coffer("get", "games/sheets/leak", "--meta").out)
 
@@ -695,6 +695,86 @@ class OutputRulesTest(CliTestCase):
     def test_options_between_group_and_action(self):
         self.assertIn('"collections"', self.coffer("collections", "--json", "ls").out)
         self.coffer("--server", "local", "whoami", "--server", "local", expect=EXIT["usage"])
+
+
+class GluedTokenTest(CliTestCase):
+    """§9 (care point 1): the token in use glued to other text in an argument is refused and never sent or shown;
+    standard error hides anything of a token's form wherever it is."""
+
+    def token_count(self):
+        return len(json.loads(self.coffer("tokens", "ls", "--json").out)["tokens"])
+
+    def test_glued_to_a_label_a_scope_or_a_path(self):
+        self.create("games/sheets")
+        before = self.token_count()
+        doc = self.write_file("d.json", "{}")
+        for args in (["tokens", "mint", "--label", "x" + self.admin, "--scope", "read:games"],
+                     ["tokens", "mint", "--label", self.admin + "x", "--scope", "read:games"],
+                     ["tokens", "mint", "--label", "note", "--scope", "read:games/" + self.admin],
+                     ["get", "games/sheets/a" + self.admin],
+                     ["put", "games/sheets/x" + self.admin, doc, "--create"]):
+            with self.subTest(args=[a[:12] for a in args]):
+                ran = self.coffer(*args, expect=EXIT["usage"])
+                # After a "/" the token is a whole word, so the check made before any profile refuses it first.
+                self.assertTrue("an argument holds the token this tool is using" in ran.err
+                                or "no token on the command line" in ran.err, ran.err)
+        self.assertEqual(self.token_count(), before)
+        self.assertEqual(self.versions("games/sheets/x"), [])
+
+    def test_glued_to_a_server_name_before_any_profile(self):
+        ran = self.tool.run("--server", "prod-" + self.admin, "whoami", echoed=True)
+        self.assertEqual(ran.code, EXIT["config"], ran)
+        self.assertIn("[token]", ran.err)
+
+    def test_a_label_that_merely_starts_like_a_token(self):
+        ran = self.tool.run("tokens", "mint", "--label", "coffer_migration_service_account", "--scope", "read:games",
+                            minted=True)
+        self.assertEqual(ran.code, 0, ran)
+        self.assertIn("label: coffer_migration_service_account", ran.err)
+
+    def test_put_refuses_a_file_holding_the_token(self):
+        self.create("games/sheets")
+        for content in ('{"pasted": "%s"}' % self.admin, '{"a": "\\u0063' + self.admin[1:] + '"}'):
+            with self.subTest(escaped=content.startswith('{"a"')):
+                ran = self.coffer("put", "games/sheets/t", self.write_file("t.json", content), "--create",
+                                  expect=EXIT["usage"])
+                self.assertIn("the file holds the token this tool is using", ran.err)
+        self.assertEqual(self.versions("games/sheets/t"), [])
+
+
+class OutputFailureEndToEndTest(CliTestCase):
+    """§9: standard output closed when the tool starts, or a file that may not grow, is exit 8 with a message."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.create("games/sheets")
+        self.created("games/sheets/a", {"text": "more than a few bytes of content"})
+
+    def run_raw(self, preexec, stdout):
+        done = subprocess.run([sys.executable, COFFER, "get", "games/sheets/a"], stdout=stdout,
+                              stderr=subprocess.PIPE, env=clean_environ(HOME=self.tool.home), timeout=60,
+                              preexec_fn=preexec)
+        self.assertNotIn(self.admin.encode(), done.stderr)
+        return done.returncode, done.stderr.decode()
+
+    def test_a_closed_standard_output(self):
+        code, err = self.run_raw(lambda: os.close(1), None)
+        self.assertEqual(code, EXIT["output_failed"], err)
+        self.assertIn("could not write to standard output", err)
+        self.assertNotIn("internal error", err)
+
+    def test_a_file_too_large(self):
+        import resource
+        import signal
+
+        def small():
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)     # a write past the limit then fails instead of killing
+            resource.setrlimit(resource.RLIMIT_FSIZE, (8, 8))
+        with tempfile.TemporaryFile(dir=self.tool.home) as f:
+            code, err = self.run_raw(small, f)
+        self.assertEqual(code, EXIT["output_failed"], err)
+        self.assertIn("could not write to standard output", err)
+        self.assertNotIn("internal error", err)
 
 
 class TokenNeverShownTest(CliTestCase):

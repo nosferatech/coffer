@@ -58,6 +58,7 @@ EXIT_CODES: List[Tuple[int, str, str]] = [
     (5, "bad_answer", "the answer is not usable: a redirect, not JSON, malformed, or an unexpected status"),
     (6, "token_in_output", "the answer holds the token in use, so nothing was printed (revoke a stored token)"),
     (7, "secret_not_shown", "a token was minted but its secret could not be written: revoke it (id on stderr)"),
+    (8, "output_failed", "standard output could not be written: closed, disk full, or file too large"),
     (10, "bad_request", "the server refused the request as malformed (400, 411, 428)"),
     (11, "unauthorized", "the token is missing, unknown, revoked or expired (401)"),
     (12, "forbidden", "the token may not do this, or the instance does not serve admin (403)"),
@@ -300,7 +301,10 @@ def _kind(value: Any) -> str:
 
 # -- output ----------------------------------------------------------------------------------------------------------
 
+# A token typed by mistake as a whole argument, before any profile is loaded (so the token in use is not known).
 _ANY_TOKEN = re.compile(r"(?<![A-Za-z0-9_-])coffer_[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
+# Anything of a token's form, wherever it occurs, even glued to other text: replaced on standard error.
+_TOKEN_ANYWHERE = re.compile(r"coffer_[A-Za-z0-9_-]{43}")
 _SPACE = "\\u%04x" % 0x20
 
 
@@ -309,7 +313,8 @@ class Output:
 
     Standard output is held until the command has succeeded and then written whole, or not at all: if it holds the
     token in use, nothing of it is written and the command fails (exit 6), so a document is never printed altered.
-    Standard error replaces the token in use, and any other string of a token's exact form, with "[token]"."""
+    Standard error replaces the token in use, and any string of a token's form wherever it occurs, with "[token]".
+    A failure to write standard output (closed, disk full, file too large) is exit 8; a closed pipe is success."""
 
     def __init__(self, stdout: Any, stderr: Any):
         self._stdout, self._stderr = stdout, stderr
@@ -317,6 +322,7 @@ class Output:
         self._pending: List[str] = []
         self.redacted = False
         self.stdout_broken = False
+        self.where = "the server's answer"      # what standard output holds, for the message of exit 6
 
     def hide(self, secret: Optional[str]) -> None:
         if secret and secret not in self._secrets:
@@ -324,6 +330,8 @@ class Output:
 
     @staticmethod
     def _write(stream: Any, text: str) -> None:
+        if stream is None:                       # the stream was closed when the tool started
+            raise OSError(9, "it is closed")
         stream.write(text.encode("utf-8", "backslashreplace"))
         stream.flush()
 
@@ -334,7 +342,7 @@ class Output:
         shown = text
         for secret in self._secrets:
             shown = shown.replace(secret, "[token]")
-        shown = _ANY_TOKEN.sub("[token]", shown)
+        shown = _TOKEN_ANYWHERE.sub("[token]", shown)
         if shown != text:
             self.redacted = True
         self._write(self._stderr, shown + "\n")
@@ -343,11 +351,17 @@ class Output:
         """Write what the command printed, all of it or, when it holds the token in use, none of it."""
         text, self._pending = "".join(self._pending), []
         if any(secret in text for secret in self._secrets):
-            raise Fail("token_in_output", "the answer holds the token this tool is using, so it was not printed; a "
-                                          "token stored in a document is exposed to everyone who can read it: "
-                                          "revoke it and mint a new one")
+            raise Fail("token_in_output", f"the token this tool is using is in {self.where}, so nothing was printed; "
+                                          "everyone who can read that has the token: revoke it and mint a new one")
         if text:
-            self._write(self._stdout, text)
+            try:
+                self._write(self._stdout, text)
+            except BrokenPipeError:
+                raise
+            except OSError as e:
+                self.stdout_broken = True        # so that the interpreter's last flush cannot fail again
+                raise Fail("output_failed", f"could not write to standard output: "
+                                            f"{clean(e.strerror or type(e).__name__)}") from None
 
     def discard(self) -> None:
         self._pending = []
@@ -637,8 +651,14 @@ def tls_context(ca_file: Optional[str]) -> ssl.SSLContext:
     ca_file alone or the system's authorities from their compiled-in place, never SSL_CERT_FILE or SSL_CERT_DIR."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)      # CERT_REQUIRED and check_hostname
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    if sys.version_info >= (3, 13):
+        # What ssl.create_default_context adds from Python 3.13 on, so that the tool is never more permissive.
+        ctx.verify_flags |= ssl.VERIFY_X509_STRICT | ssl.VERIFY_X509_PARTIAL_CHAIN   # type: ignore[attr-defined]
     if ca_file is not None:
-        ctx.load_verify_locations(cafile=ca_file)
+        try:
+            ctx.load_verify_locations(cafile=ca_file)
+        except (OSError, ssl.SSLError):
+            raise Fail("config", f"cannot read the ca_file {clean(ca_file)}: it must be a file of PEM certificates")
     elif os.name == "nt":
         for store in ("CA", "ROOT"):
             for cert, encoding, trust in ssl.enum_certificates(store):   # type: ignore[attr-defined]
@@ -653,8 +673,12 @@ def tls_context(ca_file: Optional[str]) -> ssl.SSLContext:
         capath = paths.openssl_capath if paths.openssl_capath and os.path.isdir(paths.openssl_capath) else None
         if cafile is None and capath is None:
             raise Fail("config", "this Python's OpenSSL has no trusted authorities at its default place "
-                                 f"({clean(paths.openssl_cafile)}); give the server's authority with ca_file")
-        ctx.load_verify_locations(cafile=cafile, capath=capath)
+                                 f"({clean(paths.openssl_cafile)}): install the system's certificates, or give "
+                                 "the server's authority with ca_file")
+        try:
+            ctx.load_verify_locations(cafile=cafile, capath=capath)
+        except (OSError, ssl.SSLError):
+            raise Fail("config", f"cannot read the system's trusted authorities at {clean(cafile or capath)}")
     return ctx
 
 
@@ -750,10 +774,7 @@ class Client:
         p = self.profile
         if p.scheme == "https":
             if self._context is None:
-                try:
-                    self._context = tls_context(p.ca_file)
-                except (OSError, ssl.SSLError):
-                    raise Fail("config", f"cannot read ca_file of {p.name}: it must be a file of PEM certificates")
+                self._context = tls_context(p.ca_file)
             return http.client.HTTPSConnection(p.host, p.port, timeout=timeout, context=self._context)
         return http.client.HTTPConnection(p.host, p.port, timeout=timeout)
 
@@ -800,6 +821,10 @@ class Client:
         connection, the TLS handshake or a slow answer. At the deadline the worker's socket is shut down; each of its
         socket operations also times out on its own, so the worker ends soon after."""
         where = f"{clean(self.profile.host)}:{self.profile.port}"
+        late = f"no complete answer from {where} within {self.timeout:g} s"
+        if method != "GET":
+            late += ("; the request may still have reached the server and taken effect: check (for a document, "
+                     "coffer get --meta) before retrying")
         deadline = time.monotonic() + self.timeout
         state: Dict[str, Any] = {}
         finished = threading.Event()
@@ -826,7 +851,7 @@ class Client:
                         dup.close()
                 except OSError:
                     pass
-            raise Fail("unreachable", f"no complete answer from {where} within {self.timeout:g} s")
+            raise Fail("unreachable", late)
         error = state.get("error")
         if error is None:
             return state["result"]
@@ -837,7 +862,7 @@ class Client:
                                       f"({clean(error.verify_message)}); coffer always verifies certificates (a "
                                       "private authority can be given with ca_file)")
         if isinstance(error, socket.timeout):
-            raise Fail("unreachable", f"no complete answer from {where} within {self.timeout:g} s")
+            raise Fail("unreachable", late)
         if isinstance(error, OSError):          # refused, reset, no route, name lookup, TLS handshake
             reason = clean(getattr(error, "strerror", None) or type(error).__name__)
             raise Fail("unreachable", f"could not reach {where}: {reason}")
@@ -876,15 +901,19 @@ class Client:
         finally:
             conn.close()
 
-    def pages(self, path: str, key: str, cursor: Any, limit: Optional[int]) -> Tuple[Dict[str, Any], List[Any]]:
+    def pages(self, path: str, key: str, cursor: Any, parse_next: Any, limit: Optional[int],
+              descending: bool = False) -> Tuple[Dict[str, Any], List[Any]]:
         """Follow a paged answer (history, tokens) to its end, or until `limit` entries: (the first answer with every
         entry, every entry). The answer's `next` says where a later call would go on, or is null. `cursor(entry)` is
-        an entry's key, which the service's `next` must repeat for the page's last entry. The answer is not usable,
-        and the paging stops, when a page is empty but says more follow, when `next` is not the page's last entry's
-        key or names a page already read, or when there are more than MAX_ENTRIES entries without --limit."""
-        ceiling = limit if limit is not None else MAX_ENTRIES
+        an entry's key, and `parse_next` reads the service's `next` as one. The answer is not usable (exit 5), and
+        the paging stops, when an entry repeats one already read or, for a list that is `descending` (history,
+        newest first), is not lower than the one before; when a page is empty but says more follow; when `next` is
+        not the key of the page's last entry; or when the list passes MAX_ENTRIES, the ceiling whatever --limit
+        says. A page holding more than was asked for is cut."""
+        ceiling = min(limit, MAX_ENTRIES) if limit is not None else MAX_ENTRIES
         entries: List[Any] = []
-        seen = set()
+        keys = set()
+        previous: Any = None
         first: Optional[Dict[str, Any]] = None
         before: Optional[str] = None
         following: Any = None
@@ -893,23 +922,33 @@ class Client:
             q = [("limit", str(want))] + ([("before", before)] if before is not None else [])
             data = self.request("GET", path, q).data
             items = entries_of(data, key)
-            following = data.get("next")
             first = first or data
-            if len(items) > want:                 # more than asked for: keep what was asked for
+            cut = len(items) > want               # more than asked for: keep what was asked for
+            if cut:
                 items = items[:want]
-                following = cursor(items[-1]) if items else None
+            for item in items:
+                k = cursor(item)
+                if k in keys or (descending and previous is not None and k >= previous):
+                    raise bad_answer("its entries repeat or are out of order")
+                keys.add(k)
+                previous = k
             entries += items
+            if cut:
+                following = cursor(items[-1])
+            elif data.get("next") is None:
+                following = None
+            else:
+                following = parse_next(data.get("next"))
+                if not items:
+                    raise bad_answer("a page holds no entry but says more follow")
+                if following != cursor(items[-1]):
+                    raise bad_answer("a page's next does not move on from its last entry")
             if following is None:
                 break
-            if not items:
-                raise bad_answer("a page holds no entry but says more follow")
-            last = cursor(items[-1])
-            if following != last or following in seen:
-                raise bad_answer("a page's next does not move on from its last entry")
-            seen.add(following)
             if len(entries) >= ceiling:
-                if limit is None:
-                    raise bad_answer(f"the list has more than {MAX_ENTRIES} entries; give --limit to read part of it")
+                if limit is None or limit > MAX_ENTRIES:
+                    raise bad_answer(f"the list has more than {MAX_ENTRIES} entries, more than coffer reads at "
+                                     f"once; give a --limit of at most {MAX_ENTRIES}")
                 break
             before = str(following)
         result = dict(first)
@@ -1005,7 +1044,8 @@ def cmd_tokens_mint(args: argparse.Namespace, client: Client, out: Output) -> in
 
 
 def cmd_tokens_ls(args: argparse.Namespace, client: Client, out: Output) -> int:
-    data, entries = client.pages("tokens", "tokens", token_id_of, args.limit)
+    out.where = "the token list (a token's label)"
+    data, entries = client.pages("tokens", "tokens", token_id_of, lambda v: token_id_of({"id": v}), args.limit)
     if args.json:
         return done(args, out, data)
     out.table(("ID", "ACTIVE", "EXPIRES", "REVOKED_AT", "SCOPES", "LABEL"),
@@ -1017,12 +1057,14 @@ def cmd_tokens_ls(args: argparse.Namespace, client: Client, out: Output) -> int:
 
 
 def cmd_tokens_revoke(args: argparse.Namespace, client: Client, out: Output) -> int:
+    out.where = "the revoked token's label"
     data = client.request("DELETE", "tokens/" + check_token_id(args.id)).data
     return done(args, out, data, f"revoked the token {clean(data.get('id'))} ({clean(data.get('label'))}) at "
                                  f"{clean(data.get('revoked_at'))}")
 
 
 def cmd_ls(args: argparse.Namespace, client: Client, out: Output) -> int:
+    out.where = "the listing (a document's path or writer's label)"
     path = check_path(args.collection)
     data = client.request("GET", "docs/" + path, [("deleted", "1")] if args.deleted else None).data
     if "documents" not in data:
@@ -1044,6 +1086,8 @@ def read_document(client: Client, path: str, version: Optional[int] = None) -> D
 
 
 def cmd_get(args: argparse.Namespace, client: Client, out: Output) -> int:
+    out.where = ("the document's details (its path or writer's label)" if args.meta
+                 else "the document (its content or writer's label)" if args.json else "the document's content")
     path = check_path(args.path)
     version = check_number(args.version, "--version") if args.version is not None else None
     data = read_document(client, path, version)
@@ -1110,6 +1154,11 @@ def cmd_put(args: argparse.Namespace, client: Client, out: Output) -> int:
     path = check_path(args.path, document=True)
     etag = check_etag(args.if_match) if args.if_match is not None else None
     body = document_from_bytes(read_input(args.file), "standard input" if args.file == "-" else clean(args.file))
+    if client.profile.token.encode("ascii") in body:
+        raise Fail("usage", "the file holds the token this tool is using, so it was not sent: a token stored in a "
+                            "document is exposed to everyone who can read it; remove it, and revoke the token if "
+                            "the file was shared")
+    out.where = "the answer about the saved document"
     if args.create:
         answer = client.request("PUT", "docs/" + path, body=body, headers={"If-None-Match": "*"})
     elif etag is not None:
@@ -1127,8 +1176,10 @@ def cmd_rm(args: argparse.Namespace, client: Client, out: Output) -> int:
 
 
 def cmd_history(args: argparse.Namespace, client: Client, out: Output) -> int:
+    out.where = "the history (a version's writer's label)"
     path = check_path(args.path, document=True)
-    data, versions = client.pages("history/" + path, "versions", lambda v: Number(str(version_of(v))), args.limit)
+    data, versions = client.pages("history/" + path, "versions", version_of, lambda v: version_of({"version": v}),
+                                  args.limit, descending=True)
     if args.json:
         return done(args, out, data)
     out.table(("VERSION", "ETAG", "WRITTEN_AT", "DELETED", "WRITER_ID", "WRITER"),
@@ -1162,6 +1213,7 @@ def cmd_restore_version(args: argparse.Namespace, client: Client, out: Output) -
 
 
 def cmd_whoami(args: argparse.Namespace, client: Client, out: Output) -> int:
+    out.where = "this token's own details (its label)"
     data = client.request("GET", "whoami").data
     if args.json:
         return done(args, out, data)
@@ -1297,6 +1349,10 @@ def run(argv: Sequence[str], out: Output, environ: Dict[str, str]) -> int:
     args.json = bool(args.json)
     profile = load_profile(args.server, environ)
     out.hide(profile.token)
+    if any(profile.token in arg for arg in argv):
+        # Glued to other text (a label, a path, a scope), it would be sent and stored: refuse it, never repeat it.
+        raise Fail("usage", "an argument holds the token this tool is using, so nothing was sent; arguments are "
+                            "visible to other users and stay in the shell's history: revoke the token")
     if args.timeout is not None:
         if not 0 < args.timeout <= 3600:
             raise Fail("usage", "--timeout must be from 1 to 3600 seconds")
@@ -1322,18 +1378,25 @@ def where_raised(exc: BaseException) -> str:
 def main(argv: Optional[Sequence[str]] = None, environ: Optional[Dict[str, str]] = None,
          stdout: Any = None, stderr: Any = None) -> int:
     """Run the tool; its exit code. Nothing escapes it: every failure is a message and an exit code."""
-    out = Output(stdout or sys.stdout.buffer, stderr or sys.stderr.buffer)
+    out = Output(stdout or (sys.stdout.buffer if sys.stdout is not None else None),
+                 stderr or (sys.stderr.buffer if sys.stderr is not None else None))
     try:
         code = run(sys.argv[1:] if argv is None else argv, out, dict(os.environ) if environ is None else environ)
     except Fail as e:
         out.discard()
-        out.err("coffer: " + e.message)
-        for line in e.lines:
-            out.err("  " + line)
+        try:
+            out.err("coffer: " + e.message)
+            for line in e.lines:
+                out.err("  " + line)
+        except OSError:                  # standard error is closed or full too: the exit code is all there is
+            pass
         code = e.code
     except KeyboardInterrupt:
         out.discard()
-        out.err("coffer: interrupted")
+        try:
+            out.err("coffer: interrupted")
+        except OSError:
+            pass
         code = EXIT["interrupted"]
     except BrokenPipeError:              # standard output is a closed pipe (coffer history ... | head)
         out.stdout_broken = True
@@ -1342,15 +1405,18 @@ def main(argv: Optional[Sequence[str]] = None, environ: Optional[Dict[str, str]]
         code = e.code if isinstance(e.code, int) else 0
     except BaseException as e:           # a bug: its type and line, never its message (it could hold anything)
         out.discard()
-        out.err(f"coffer: internal error: {type(e).__name__} at {where_raised(e)}; this is a bug in coffer, "
-                "please report this line")
+        try:
+            out.err(f"coffer: internal error: {type(e).__name__} at {where_raised(e)}; this is a bug in coffer, "
+                    "please report this line")
+        except OSError:
+            pass
         code = EXIT["bug"]
     if out.redacted:
         try:
             out.err("coffer: a token in the server's text was shown as [token]")
         except OSError:
             pass
-    if out.stdout_broken and stdout is None:
+    if out.stdout_broken and stdout is None and sys.stdout is not None:
         # Point standard output at nothing, so that the interpreter's last flush of what could not be written
         # cannot fail with a traceback or change the exit code.
         try:

@@ -331,8 +331,9 @@ coffer restore-version games/sheets/alice 7
   there now; nothing is retried. `restore-version` works the same way: it puts an old version's body on top of the
   current one, undeletes a deleted document, refuses a version that is a deletion, and writes nothing when the
   version asked for is already the newest.
-- `put` checks that the file is one JSON object before sending, and sends it as compact UTF-8 with its numbers
-  exactly as written.
+- `put` checks that the file is one JSON object, and that it does not hold the token in use, before sending, and
+  sends it as compact UTF-8 with its numbers exactly as written. A write that runs out of time may still have
+  reached the server: check with `coffer get --meta` before trying again.
 - **Output** is for people by default; `--json` prints the server's answer as JSON (paged lists joined into one).
   `tokens mint` prints the new token's secret alone on standard output, once (`coffer tokens mint ... >
   token.txt`), and everything else on standard error. Labels, paths and messages from the server are printed with
@@ -350,6 +351,7 @@ coffer restore-version games/sheets/alice 7
 | 5 | `bad_answer` | the answer is not usable: a redirect, not JSON, malformed, or an unexpected status |
 | 6 | `token_in_output` | the answer holds the token in use, so nothing was printed (revoke a stored token) |
 | 7 | `secret_not_shown` | a token was minted but its secret could not be written: revoke it (id on stderr) |
+| 8 | `output_failed` | standard output could not be written: closed, disk full, or file too large |
 | 10 | `bad_request` | the server refused the request as malformed (400, 411, 428) |
 | 11 | `unauthorized` | the token is missing, unknown, revoked or expired (401) |
 | 12 | `forbidden` | the token may not do this, or the instance does not serve admin (403) |

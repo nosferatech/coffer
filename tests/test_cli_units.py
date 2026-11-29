@@ -581,7 +581,7 @@ class TlsContextTest(unittest.TestCase):
         cert, _ = self_signed_cert(folder)
         with mock.patch.dict(os.environ, {"SSLKEYLOGFILE": keylog, "SSL_CERT_FILE": cert, "SSL_CERT_DIR": folder}):
             ctx = cli.tls_context(None)
-            only = cli.tls_context(cert)
+        only = cli.tls_context(cert)                # outside the patch: the planted file must not stand in for it
         self.assertEqual((ctx.verify_mode, ctx.check_hostname), (ssl.CERT_REQUIRED, True))
         self.assertIsNone(getattr(ctx, "keylog_filename", None))
         self.assertFalse(os.path.exists(keylog))
@@ -589,6 +589,79 @@ class TlsContextTest(unittest.TestCase):
         plain = cli.tls_context(None)               # built without the variables
         self.assertEqual(ctx.cert_store_stats(), plain.cert_store_stats())    # the planted SSL_CERT_FILE was not read
         self.assertEqual(only.cert_store_stats()["x509"], 1)                  # with ca_file, the only authority
+
+
+class TlsDefaultsTest(unittest.TestCase):
+    """§9: the tool's TLS context is never more permissive than this Python's ssl.create_default_context(), field by
+    field, so that a Python that tightens its default makes this test fail rather than leave the tool behind."""
+
+    def test_at_least_as_strict_as_the_default(self):
+        environ = {k: v for k, v in os.environ.items() if k not in ("SSLKEYLOGFILE", "SSL_CERT_FILE", "SSL_CERT_DIR")}
+        with mock.patch.dict(os.environ, environ, clear=True):
+            default = ssl.create_default_context()
+        tool = cli.tls_context(None)
+        self.assertEqual(default.options & ~tool.options, 0, "an option of the default is missing")
+        self.assertEqual(default.verify_flags & ~tool.verify_flags, 0, "a verify flag of the default is missing")
+        self.assertEqual(tool.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(tool.check_hostname)
+        self.assertGreaterEqual(tool.minimum_version, default.minimum_version)
+        self.assertGreaterEqual(tool.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+    def test_an_empty_system_store_is_not_called_a_ca_file_problem(self):
+        nowhere = ssl.DefaultVerifyPaths("/nonexistent/cert.pem", "/nonexistent/certs", "SSL_CERT_FILE",
+                                         "/nonexistent/cert.pem", "SSL_CERT_DIR", "/nonexistent/certs")
+        with mock.patch.object(ssl, "get_default_verify_paths", return_value=nowhere):
+            code, message = runs(cli.tls_context, None)
+        self.assertEqual(code, "config")
+        self.assertIn("install the system's certificates", message)
+        self.assertNotIn("cannot read the ca_file", message)
+
+
+class OutputFailureTest(unittest.TestCase):
+    """§9: a standard output that cannot be written is exit 8 with a clear message, never a bug."""
+
+    def test_a_full_disk_or_a_closed_stream(self):
+        class Full(io.BytesIO):
+            def write(self, b):
+                raise OSError(28, "No space left on device")
+        for stream, says in ((Full(), "No space left on device"), (None, "it is closed")):
+            o = cli.Output(stream, io.BytesIO())
+            o.out("some output")
+            code, message = runs(o.finish)
+            self.assertEqual(code, "output_failed")
+            self.assertIn(says, message)
+
+
+class TokenWhereTest(unittest.TestCase):
+    """§9: exit 6 says where the token in use was found."""
+
+    def test_the_message_names_the_place(self):
+        token = fake_token("i")
+        doc = {"path": "a/b", "version": 1, "etag": "1-aaaaaaaa", "written_at": "2026-11-28T10:00:00Z",
+               "writer": "W", "writer_id": None, "body": {"pasted": token}}
+        listed = {"tokens": [dict(ENTRY, id="0123456789abcdef", label="x" + token)], "next": None}
+        for argv, answer, says in ((["get", "a/b"], doc, "the document's content"),
+                                   (["tokens", "ls"], listed, "a token's label")):
+            with self.subTest(argv=argv):
+                code, out, err, _ = in_process(argv, lambda req, a=answer: json_answer(200, a), self)
+                self.assertEqual(code, 6, err)
+                self.assertEqual(out, "")
+                self.assertIn(says, err)
+                self.assertNotIn(token, err)
+
+
+class WriteTimeoutTest(unittest.TestCase):
+    """§9: a write that ends at the deadline says it may still have reached the server."""
+
+    def test_only_writes_say_so(self):
+        server = SilentServer(self)
+        env = {"COFFER_URL": f"http://127.0.0.1:{server.port}", "COFFER_TOKEN": fake_token("w")}
+        for argv, says in ((["collections", "create", "a", "--timeout", "1"], True),
+                           (["whoami", "--timeout", "1"], False)):
+            with self.subTest(argv=argv[0]):
+                out, err = io.BytesIO(), io.BytesIO()
+                self.assertEqual(cli.main(argv, env, out, err), 4)
+                self.assertEqual(b"may still have reached the server" in err.getvalue(), says, err.getvalue())
 
 
 class DeadlineTest(unittest.TestCase):
@@ -689,7 +762,7 @@ class HostilePagingTest(unittest.TestCase):
             code, out, err, server = in_process(["tokens", "ls"], lambda req: json_answer(
                 200, {"tokens": [token(1), token(2)], "next": "%016x" % 2}), self)
         self.assertEqual(code, 5, err)
-        self.assertIn("does not move on", err)
+        self.assertIn("repeat or are out of order", err)
         self.assertEqual(len(server.requests), 2)
         self.assertEqual(out, "")
 
@@ -721,6 +794,39 @@ class HostilePagingTest(unittest.TestCase):
         self.assertEqual(code, 5, err)
         self.assertIn("more than 7 entries", err)
         self.assertLessEqual(len(server.requests), 4)
+
+    def test_a_large_limit_is_still_bounded(self):
+        counter = iter(range(10 ** 6))
+
+        def endless(req):
+            a, b = next(counter), next(counter)
+            more = b < 100
+            return json_answer(200, {"tokens": [token(a), token(b)], "next": "%016x" % b if more else None})
+        with mock.patch.object(cli, "MAX_ENTRIES", 7):
+            code, out, err, server = in_process(["tokens", "ls", "--limit", "2147483647"], endless, self)
+        self.assertEqual(code, 5, err)
+        self.assertIn("more than 7 entries", err)
+        self.assertLessEqual(len(server.requests), 4)
+
+    def test_repeated_or_out_of_order_entries(self):
+        def version(n):
+            return {"path": "a/b", "version": n, "etag": "%d-aaaaaaaa" % n, "written_at": "2026-11-28T10:00:00Z",
+                    "writer": "W", "writer_id": None}
+        cases = [
+            (["tokens", "ls"], [{"tokens": [token(1), token(1)], "next": None}]),
+            (["history", "a/b"], [{"path": "a/b", "versions": [version(3), version(5)], "next": None}]),
+            # the second page does not start below the first page's last version
+            (["history", "a/b"], [{"path": "a/b", "versions": [version(9), version(8)], "next": 8},
+                                  {"path": "a/b", "versions": [version(8), version(7)], "next": None}]),
+            (["history", "a/b"], [{"path": "a/b", "versions": [version(9), version(8)], "next": 8},
+                                  {"path": "a/b", "versions": [version(12), version(11)], "next": None}]),
+        ]
+        for argv, pages in cases:
+            with self.subTest(argv=argv, pages=len(pages)):
+                code, out, err, server = in_process(argv, self.page(pages), self)
+                self.assertEqual(code, 5, err)
+                self.assertIn("repeat or are out of order", err)
+                self.assertEqual(len(server.requests), len(pages))
 
     def test_more_entries_than_asked_are_cut_to_the_limit(self):
         code, out, err, server = in_process(["tokens", "ls", "--json", "--limit", "3"], lambda req: json_answer(

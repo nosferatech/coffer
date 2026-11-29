@@ -272,11 +272,13 @@ class GrantsTest(DbTestCase):
         # update one column of the table; a revocation updates revoked_at alone. Neither needs another right.
         with psycopg.connect(self.service_dsn) as conn:
             conn.execute("select id from tokens where id = any(%s) order by id for share", (["0123456789abcdef"],))
-            conn.execute("update tokens set revoked_at = statement_timestamp() "
+            conn.execute("select 1 from tokens where id = '0123456789abcdef' for no key update")
+            conn.execute("update tokens set revoked_at = clock_timestamp() "
                          "where id = '0123456789abcdef' and revoked_at is null and minted_by is null")
             conn.rollback()
         # The same lock on versions, where the login may update nothing, is refused: the grant is what allows it.
-        for sql in ("select path from versions for share", "select path from versions for update"):
+        for sql in ("select path from versions for share", "select path from versions for no key update",
+                    "select path from versions for update"):
             with self.subTest(sql=sql):
                 with self.assertRaises(psycopg.errors.InsufficientPrivilege):
                     self.as_service(sql)
@@ -666,7 +668,8 @@ class OwnerRoleTest(EmptyDatabase):
         migrate.migrate(self.as_owner_through(login))
 
     def test_a_role_with_create_of_its_own_still_gets_the_advice_to_revoke(self):
-        # A member that also holds CREATE itself is named in both ways.
+        # Two roles: a member that inherits gets the membership advice only; another role that holds CREATE itself
+        # gets the advice to revoke only.
         login = self.member(inherit=True)
         other = "t_" + uuid.uuid4().hex[:10]
         self.cluster.sql("postgres", f"create role {other} login")
@@ -679,6 +682,21 @@ class OwnerRoleTest(EmptyDatabase):
         self.assertIn(f"can create in the schema public: {other}. Revoke CREATE on public from them first", message)
         self.assertIn(f"{login} can create in the schema public through its membership in {OWNER}", message)
         self.assertNotIn(f"public: {login}", message)
+
+    def test_a_member_that_also_holds_create_itself_gets_both_pieces_of_advice_at_once(self):
+        # One role that both inherits the owner's rights and was granted CREATE itself: one message names both, so
+        # the operator is not sent round twice.
+        login = self.member(inherit=True)
+        self.addCleanup(self.cluster.sql, self.dbname, f"revoke create on schema public from {login}")
+        self.as_owner(f"grant create on schema public to {login}")
+        with self.assertRaises(SqlError) as caught:
+            migrate.migrate(self.as_owner_through(login))
+        message = str(caught.exception)
+        self.assertIn(f"can create in the schema public: {login}. Revoke CREATE on public from them first", message)
+        self.assertIn(f"{login} can create in the schema public through its membership in {OWNER}", message)
+        self.as_owner(f"revoke create on schema public from {login}")
+        self.cluster.sql("postgres", f"grant {OWNER} to {login} with inherit false")
+        migrate.migrate(self.as_owner_through(login))                   # both followed: it runs
 
 
 class MigrationNamesTest(EmptyDatabase):

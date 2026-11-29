@@ -69,16 +69,22 @@ begin
                     '"revoke create on schema public from public" first';
   end if;
   -- A role that inherits the owner's rights can create in public through that membership, which no revoke of
-  -- CREATE takes away: its advice is to hold the membership without inheriting, and to SET ROLE to the owner.
+  -- CREATE takes away: its advice is to hold the membership without inheriting, and to SET ROLE to the owner. A role
+  -- that can create in public otherwise (not a member of the owner that inherits, or granted CREATE itself or
+  -- through another role it inherits) gets the advice to revoke; a role with both gets both, in one message.
   select string_agg(rolname, ', ' order by rolname)
-           filter (where oid = db_owner or not pg_has_role(oid, db_owner, 'USAGE')),
+           filter (where oid = db_owner or not pg_has_role(oid, db_owner, 'USAGE')
+                   or exists (select 1 from aclexplode((select nspacl from pg_namespace where oid = pub)) as a
+                              where a.privilege_type = 'CREATE' and a.grantee <> 0
+                                and a.grantee not in (db_owner, (select nspowner from pg_namespace where oid = pub))
+                                and pg_has_role(r.oid, a.grantee, 'USAGE'))),
          string_agg(format('%1$s can create in the schema public through its membership in %2$s, whose rights it '
                            'inherits: grant it the membership without them (grant %2$s to %1$s with inherit false; '
                            'on Postgres 15, alter role %1$s noinherit) and run this after set role %2$s, or run it '
                            'as %2$s itself', rolname, pg_get_userbyid(db_owner)), '; ' order by rolname)
            filter (where oid <> db_owner and pg_has_role(oid, db_owner, 'USAGE'))
     into found, members
-  from pg_roles
+  from pg_roles as r
   where not (oid = any (trusted)) and has_schema_privilege(oid, pub, 'CREATE');
   if found is not null or members is not null then
     raise exception '%', concat_ws('. ',

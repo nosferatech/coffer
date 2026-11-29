@@ -32,6 +32,7 @@ import ipaddress
 import json
 import os
 import re
+import shlex
 import socket
 import ssl
 import stat
@@ -901,7 +902,9 @@ class Client:
             raise Fail("unreachable", late)
         if isinstance(error, OSError):          # refused, reset, no route, name lookup, TLS handshake
             reason = clean(getattr(error, "strerror", None) or type(error).__name__)
-            raise Fail("unreachable", f"could not reach {where}: {reason}")
+            failure = Fail("unreachable", f"could not reach {where}: {reason}")
+            failure.sent = bool(state.get("sent"))     # type: ignore[attr-defined]
+            raise failure
         if isinstance(error, http.client.HTTPException):
             raise Fail("bad_answer", f"the answer from {where} is not valid HTTP")
         raise error
@@ -920,6 +923,7 @@ class Client:
             state["fd"] = conn.sock.fileno()
             conn.sock.settimeout(left())
             conn.request(method, target, body=body, headers=headers)
+            state["sent"] = True
             conn.sock.settimeout(left())
             response = conn.getresponse()        # may close conn.sock; the answer's reader keeps the connection
             chunks: List[bytes] = []
@@ -1271,6 +1275,7 @@ RESTORE_BYTES = 16 * 1024 * 1024           # the service's default max_restore_b
 RESTORE_ENTRIES = 10000                    # the service's default max_restore_documents (design.md §5)
 BUSY_RETRIES = 3                           # more attempts after 503 busy (design.md §5: retry after a short wait)
 CONFLICT_LOOKUPS = 20                      # conflicts whose version mark is looked up, to say why each is one
+LOOKUP_BUDGET = 3.0                        # seconds for all those lookups together, after the server's answer
 TEMP_PREFIX = ".coffer-tmp-"               # a temporary file, renamed into place once it is whole
 WINDOWS_DEVICES = ({"con", "prn", "aux", "nul"} | {f"com{i}" for i in range(1, 10)}
                    | {f"lpt{i}" for i in range(1, 10)})
@@ -1364,6 +1369,9 @@ def bulk(client: Client, out: Output, method: str, path: str, query: Sequence[Tu
                 if method != "GET":
                     e.lines.append("to see whether this restore was applied, run it again with --dry-run: the "
                                    "documents it wrote then show as unchanged")
+            elif e.code == EXIT["unreachable"] and method != "GET" and getattr(e, "sent", False):
+                e.lines.append("the connection broke after the restore was sent, so it may have been applied; running "
+                               "it again is safe: the documents it wrote then show as unchanged")
             raise
 
 
@@ -2027,14 +2035,22 @@ def restore_from_folder(root: str, roots: Sequence[str], token: str, out: Output
                if at_or_below(rel[:-5] if rel.endswith(".json") else rel, roots)
                or any(r.startswith(rel + "/") for r in roots)]
     listed_cols = index.collections if index else set()
+    listed_docs = index.documents if index else {}
     problems = [f"{clean(rel)}: {why}" for rel, why in bad]
     stray = [(path, rel) for path, _, rel in found
              if path.rpartition("/")[0] not in listed_cols and path.rpartition("/")[0] not in roots
-             and path not in roots]
+             and path not in roots and path not in listed_docs]
     for path, rel in stray:
-        problems.append(f"{clean(rel)}: its collection {clean(path.rpartition('/')[0])} is not in the folder's index; "
-                        "a restore from a folder sends only what its index knows, or what you name: give the "
-                        "collection or the document after the folder to restore it")
+        collection = clean(path.rpartition("/")[0])
+        if index is not None:
+            problems.append(f"{clean(rel)}: neither it nor its collection {collection} is in the folder's index; a "
+                            "restore from a folder sends only what its index knows, or what you name by its own path: "
+                            "name the collection or the document after the folder to restore it, or name only what "
+                            "you want restored to leave it out")
+        else:
+            problems.append(f"{clean(rel)}: its collection {collection} is not named; without an index, a restore from "
+                            "a folder sends only the collections and documents named by their own paths: name it to "
+                            "restore it, or name only what you want restored to leave it out")
     cols = {p.rpartition("/")[0] for p, _, _ in found}
     if index is not None:
         cols |= {c for c in index.collections if not roots or at_or_below(c, roots)}
@@ -2147,9 +2163,12 @@ def check_report(report: Any) -> Dict[str, Any]:
 def conflict_reasons(report: Dict[str, Any], etags: Dict[Any, Optional[str]], client: Client) -> Dict[str, str]:
     """Why each conflict is one, from the etag the file gave: none; a version this store never had (a mark from
     another store, or a later version than the store's newest); or an older version of this store, edited in the file
-    while the store moved on. The version is looked up for at most CONFLICT_LOOKUPS conflicts; a lookup that fails
-    says only what is sure."""
+    while the store moved on. The version is looked up for at most CONFLICT_LOOKUPS conflicts, all within
+    LOOKUP_BUDGET seconds, and the lookups stop at the first that fails; for a conflict not looked up, only what is
+    sure is said."""
     reasons: Dict[str, str] = {}
+    deadline = time.monotonic() + LOOKUP_BUDGET
+    lookups, failed = 0, False
     for c in report["documents"]["conflicts"]:
         path = c.get("path")
         if not isinstance(path, str) or path not in etags:
@@ -2165,15 +2184,22 @@ def conflict_reasons(report: Dict[str, Any], etags: Dict[Any, Optional[str]], cl
         if isinstance(newest, Number) and _WHOLE.fullmatch(newest.text) and number > int(newest.text):
             reasons[path] = foreign
             continue
-        if len(reasons) >= CONFLICT_LOOKUPS or not is_valid_path(path, document=True):
-            reasons[path] = f"the file names version {etag}; the store has changed since, or the mark is not from it"
+        unsure = f"the file names version {etag}; the store has changed since, or the mark is not from it"
+        left = deadline - time.monotonic()
+        if failed or lookups >= CONFLICT_LOOKUPS or left < 0.1 or not is_valid_path(path, document=True):
+            reasons[path] = unsure
             continue
+        lookups += 1
+        keep, client.timeout = client.timeout, min(client.timeout, left)
         try:
             had = etag_of(read_document(client, path, number))
         except ApiFail as e:
             had = None if e.status == 404 else "?"
         except Fail:
             had = "?"
+        finally:
+            client.timeout = keep
+        failed = had == "?"
         if had == etag:
             reasons[path] = f"edited in the file from version {number}, and changed in the store since"
         elif had is None or had != "?":
@@ -2184,7 +2210,7 @@ def conflict_reasons(report: Dict[str, Any], etags: Dict[Any, Optional[str]], cl
 
 
 def report_lines(report: Dict[str, Any], args: argparse.Namespace, reasons: Optional[Dict[str, str]] = None,
-                 creation_held: bool = False) -> List[str]:
+                 name_them: Optional[str] = None) -> List[str]:
     """The restore's report for a person (design.md §6): what happened to each collection and document, never a
     body, and what to do next."""
     reasons = reasons or {}
@@ -2203,9 +2229,9 @@ def report_lines(report: Dict[str, Any], args: argparse.Namespace, reasons: Opti
             lines.extend("  " + clean(i) for i in items)
     section("collections created", cols["created"])
     section("collections missing", cols["missing"], ", which only an admin token creates, and not with --no-create")
-    if cols["missing"] and creation_held:
-        lines.append("note: a restore from a folder creates a collection only when you name it after the folder, "
-                     "such as: coffer restore --dir DIR " + clean(cols["missing"][0]))
+    if cols["missing"] and name_them:
+        lines.append("note: a restore from a folder creates a collection only when every collection it sends is "
+                     "named by its own path; to create them, run: " + name_them)
     section("collections dropped", cols["dropped"], ", which a restore never writes into (coffer collections undrop "
                                                     "brings one back)")
     if cols["clash"]:
@@ -2307,19 +2333,23 @@ def cmd_restore(args: argparse.Namespace, client: Client, out: Output) -> int:
     else:
         etags = {p: etag for _, documents in collections for p, etag, _ in documents}
         reasons = conflict_reasons(report, etags, client) if report["documents"]["conflicts"] else {}
-        for line in report_lines(report, args, reasons, creation_held):
+        name_them = None
+        if creation_held:
+            command = ["coffer", "restore", "--dir", args.dir] + sorted(c for c, _ in collections)
+            name_them = " ".join(shlex.quote(clean(word)) for word in command)
+        for line in report_lines(report, args, reasons, name_them):
             out.out(line)
     if status == 409:
         return EXIT["restore_stopped"]
     if args.dir is not None and not args.dry_run and not args.no_refresh:
         out.finish()             # the report of an applied restore is out before the refresh can fail or be stopped
         refresh_folder(args.dir, index, [p for _, documents in collections for p, _, _ in documents], report,
-                       client, out)
+                       client, out, roots)
     return 0
 
 
 def refresh_folder(root: str, index: Optional[Index], sent: Sequence[str], report: Dict[str, Any], client: Client,
-                   out: Output) -> None:
+                   out: Output, roots: Sequence[str]) -> None:
     """After a restore from a folder that the server applied (design.md §6): for each document the restore sent and
     the store created, updated or found unchanged, a file whose value equals the store's document now is written in
     the tool's form and its index entry takes the new version; any other file is left exactly as it is, keeps its old
@@ -2337,15 +2367,13 @@ def refresh_folder(root: str, index: Optional[Index], sent: Sequence[str], repor
     refreshed: List[str] = []
     shown = clean(root)
     if targets:
-        cols = sorted({p.rpartition("/")[0] for p in targets})
         try:
-            collections = check_backup(ask_backup(client, out, cols, False), False, cols, limits=False)
+            store = refresh_reads(client, out, targets)
         except Fail as e:
             out.err(f"coffer: warning: the restore was applied, but the folder could not be refreshed ({e.message}); "
                     "its files still hold what was restored, and its index the versions from before, so a later "
                     "restore --dir of an edited file there is judged against those versions")
             return
-        store = {d["path"]: d for _, documents in collections for d in documents}
         holders = [clean(p) for p in targets if p in store and client.profile.token in dump(store[p], shown=False)]
         if holders:
             raise Fail("token_in_output", "the restore was applied, but the restored documents hold the token this "
@@ -2369,13 +2397,14 @@ def refresh_folder(root: str, index: Optional[Index], sent: Sequence[str], repor
                 raw = read_regular(os.path.join(root, rel), MAX_FILE)
                 canon = canonical(d["body"])
                 if canonical_of(raw) != canon:
-                    left.append((p, "the store holds other content now (written since the restore)"))
+                    left.append((p, "the file or the store changed since the restore"))
                     continue
                 content = document_file(d["body"])
                 if raw != content:
                     write_atomic(os.path.join(root, *p.split("/")[:-1]), rel.split("/")[-1], content, True)
                 entries[p] = {"version": version_of(d), "etag": etag_of(d), "sha256": sha256(canon)}
-                cols_now.add(p.rpartition("/")[0])
+                if p.rpartition("/")[0] in roots:       # the index lists a collection only once it is named
+                    cols_now.add(p.rpartition("/")[0])
                 refreshed.append(p)
             write_index(root, Index(cols_now, entries).to_bytes())
         except (OSError, ValueError) as e:
@@ -2389,6 +2418,33 @@ def refresh_folder(root: str, index: Optional[Index], sent: Sequence[str], repor
                 "against the version the index records:")
         for p, why in sorted(left):
             out.err(f"    {clean(p + '.json')}: {why}")
+
+
+def refresh_reads(client: Client, out: Output, targets: Sequence[str]) -> Dict[str, Dict[str, Any]]:
+    """The store's documents `targets` now, by path, as the refresh needs them: from one backup of their collections,
+    or, when that is refused with 403 (a token scoped to the documents themselves, which the design gives as its
+    example), one read of each document. A document the store no longer holds is left out."""
+    cols = sorted({p.rpartition("/")[0] for p in targets})
+    try:
+        collections = check_backup(ask_backup(client, out, cols, False), False, cols, limits=False)
+        return {d["path"]: d for _, documents in collections for d in documents}
+    except ApiFail as e:
+        if e.status != 403:
+            raise
+    store: Dict[str, Dict[str, Any]] = {}
+    for p in targets:
+        try:
+            d = read_document(client, p)
+        except ApiFail as e:
+            if e.status == 404:
+                continue
+            raise
+        if d.get("path") != p or not isinstance(d.get("body"), dict):
+            raise bad_answer(f"the read of {clean(p)} holds another document or no body")
+        version_of(d)
+        etag_of(d)
+        store[p] = d
+    return store
 
 
 # -- the command line ------------------------------------------------------------------------------------------------

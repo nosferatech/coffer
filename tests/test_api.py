@@ -4,6 +4,7 @@ import logging
 import socket
 import struct
 import threading
+import time
 import unittest
 from datetime import datetime
 
@@ -337,7 +338,11 @@ class ConnectionBoundTest(ServiceTestCase):
             self.assertTrue(answer.startswith(b"HTTP/1.0 200 "), answer[:40])
         finally:
             held.close()
-        self.assertEqual(self.call("GET", "/v1/health")[0], 200)     # the slot was given back
+        # The slot is given back once the server has read the client's close, which can come after the client sends
+        # its next request; so wait for it (bounded), rather than expect it at once.
+        deadline = time.monotonic() + 30
+        while self.call("GET", "/v1/health")[0] != 200:
+            self.assertLess(time.monotonic(), deadline, "the slot was not given back within 30 s")
 
 
 class RequestDeadlineTest(ServiceTestCase):

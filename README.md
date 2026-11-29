@@ -10,8 +10,8 @@ It is meant for small datasets that several people and programs edit, and that m
 
 **Status: being built.** The design is in [`docs/design.md`](docs/design.md); its section 12 says what works today.
 Steps 1 to 3 are built: the service checks tokens, stores collections and versioned documents with the version check
-and the limits of design.md §5, and mints, lists and revokes tokens over the API. Backup and restore, and the `coffer`
-command line tool, come in the next step.
+and the limits of design.md §5, and mints, lists and revokes tokens over the API. The `coffer` command line tool
+is built except for its `backup` and `restore` commands, which come with backup and restore in the next step.
 
 ## What it needs
 
@@ -249,6 +249,107 @@ What a client must handle:
 An operator whose database has passed `max_database_bytes` makes room as design.md §5 says: revoke the token that
 caused it, delete its `versions` rows in SQL as the owner, and run `VACUUM FULL` on `versions`. The service measures
 the size at most once a minute, so writes resume within a minute.
+
+## The command line tool
+
+`coffer` is one Python script, `bin/coffer`, for Python 3.9 or later with the standard library only. It needs
+nothing else from this repository, so install it by copying that one file:
+
+```sh
+install -m 755 bin/coffer ~/.local/bin/coffer      # any folder on your PATH
+coffer --help
+```
+
+Its behaviour is specified in design.md §9. It does not have `backup` and `restore` yet; they come with the next step.
+
+### Configuration
+
+The address and the token come from `~/.config/coffer/config`, a JSON file of named servers:
+
+```json
+{
+  "default": "public",
+  "servers": {
+    "public": {"url": "https://coffer.example.org", "token": "coffer_..."},
+    "admin":  {"url": "http://admin.example.org:8081", "token": "coffer_...", "plain_http": true}
+  }
+}
+```
+
+- The tool refuses the file unless it is yours and private: `chmod 600 ~/.config/coffer/config`.
+- `--server NAME` picks a profile; otherwise the pair `COFFER_URL` and `COFFER_TOKEN` is used when set (both are
+  needed: an address and a token always come from the same place); otherwise the file's `default`. Admin commands
+  (`collections`, and minting admin or `mint` tokens) go to the admin instance: `coffer --server admin collections ls`.
+- A profile may also hold `timeout` (seconds for a whole request, 30 by default; `--timeout` overrides it),
+  `ca_file` and `plain_http`.
+- **There is no option to pass a token on the command line**: arguments are visible to other users in the process
+  list and stay in your shell's history. The tool never prints the token, in any output or error.
+- **TLS is always verified.** For an instance whose certificate comes from a private authority, set `ca_file` to
+  that authority's certificate (PEM): it adds a trusted authority and never turns verification off.
+- **Plain `http://` is refused except to loopback** (`localhost`, `127.0.0.1`, `::1`), so a token cannot cross a
+  network in the clear by mistake. The one exception is a profile with `"plain_http": true`, meant for an admin
+  instance on a private address reached over a network that is already encrypted, such as a VPN. On every run
+  that uses it the tool warns that the token is sent without TLS to that host. It can only be set in the config
+  file, never from the environment, and an `https://` profile may not carry it.
+- No proxy is used (`HTTP_PROXY`, `HTTPS_PROXY` and the system's settings are ignored) and no redirect is followed:
+  the token goes to the configured address and nowhere else.
+
+### Commands
+
+```sh
+coffer whoami                                     # which server and token: id, label, scopes, expiry
+coffer --server admin collections create games/sheets   # also: drop, undrop, ls
+coffer --server admin tokens mint --label "Alice's sheet" --scope write:games/sheets/alice --expires 90d
+coffer tokens ls [--limit N]                      # tokens revoke <id>
+coffer ls games/sheets [--deleted]
+coffer get games/sheets/alice > alice.json        # the body alone
+coffer get games/sheets/alice --meta              # version, etag, time, writer
+coffer put games/sheets/alice alice.json --if-match 7-3fa9c2e1    # or --create, or --force; - reads stdin
+coffer rm games/sheets/alice --if-match 8-0b1c2d3e
+coffer history games/sheets/alice [--limit N]
+coffer restore-version games/sheets/alice 7
+```
+
+- **A write always names a version.** `put` needs exactly one of `--if-match <etag>` (the etag `get --meta` showed
+  when you read it), `--create` (a new document) or `--force` (on top of whatever is there now: the tool reads the
+  current etag and sends it). If someone saves in between, the write fails with exit code 14 and shows what is
+  there now; nothing is retried. `restore-version` works the same way: it puts an old version's body on top of the
+  current one, undeletes a deleted document, refuses a version that is a deletion, and writes nothing when the
+  version asked for is already the newest.
+- `put` checks that the file is one JSON object before sending, and sends it as compact UTF-8 with its numbers
+  exactly as written.
+- **Output** is for people by default; `--json` prints the server's answer as JSON (paged lists joined into one).
+  `tokens mint` prints the new token's secret alone on standard output, once (`coffer tokens mint ... >
+  token.txt`), and everything else on standard error. Labels, paths and messages from the server are printed with
+  control and invisible characters escaped, so they cannot change your terminal.
+
+### Exit codes
+
+| Code | Name | Meaning |
+| --- | --- | --- |
+| 0 | `ok` | success |
+| 1 | `bug` | the tool itself failed (a bug: please report the type and line it prints) |
+| 2 | `usage` | a usage error: the arguments, or a path, scope or file checked before sending |
+| 3 | `config` | a configuration error: no or bad configuration, a file others can read, a refused address |
+| 4 | `unreachable` | could not reach the server: connection, name lookup, TLS, or no answer in time |
+| 5 | `bad_answer` | the answer is not usable: a redirect, not JSON, or an unexpected status (500 included) |
+| 10 | `bad_request` | the server refused the request as malformed (400, 411, 428) |
+| 11 | `unauthorized` | the token is missing, unknown, revoked or expired (401) |
+| 12 | `forbidden` | the token may not do this, or the instance does not serve admin (403) |
+| 13 | `not_found` | not found, deleted, or in a dropped collection (404) |
+| 14 | `version_conflict` | the document is not at the version named (412): nothing was written |
+| 15 | `collection_conflict` | a collection path clashes, or the collection is not dropped (409) |
+| 16 | `too_large` | too large (413) |
+| 17 | `rate_limited` | too many writes; the message says how many seconds to wait (429) |
+| 18 | `database_full` | the database is full until an admin makes room (507) |
+| 19 | `unavailable` | the service is busy or its database unavailable; try again (503, 408) |
+
+### Testing the tool
+
+Its tests are part of `bash ci/check.sh`: `tests/test_cli_units.py` loads the script as a module and tests its
+parsing, configuration and output; `tests/test_cli.py` runs the real script as a subprocess against the real
+service started by the test harness, and against small stand-in servers for redirects, slow and malformed answers,
+and checks every run's output for the tokens in use.
 
 ## The first admin token
 

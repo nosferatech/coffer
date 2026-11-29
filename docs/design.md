@@ -27,7 +27,14 @@ Rules:
 - A segment starts with `a-z` or `0-9` and continues with `a-z`, `0-9`, `-`, `_` and `.`, at most 64 characters. So `.` and `..` are not segments. A whole path is at most 200 characters. A request whose path breaks these rules, or contains a percent sign, gets 400.
 - **No collection path is a prefix of another, compared a whole segment at a time.** So `games/sheets` and `games/sheets/old` cannot both exist, but `games/sheets` and `games/sheets-old` can. Every document path then belongs to exactly one collection: find the one collection that is a prefix of the path, and what is left must be a single segment. **A dropped collection still counts for this rule**, so its path, and the paths of its documents, stay reserved.
 - A document has no children. It is a JSON object of at most 256 KiB (a setting). Coffer does not check what is inside; the application that uses it owns its own format.
-- **Coffer keeps the JSON value, not its bytes.** Key order and white space are not preserved, and two documents are equal when their values are equal. A string that contains the character `\u0000` is refused (400), because Postgres cannot store it.
+- **What the size limit measures.** The bytes sent, with each number counted at its length written out in full, because Postgres keeps a number's value and returns it written out: the 8-byte `1e131071` comes back as 131,072 digits, so it counts as 131,072 bytes. The length is computed from the literal's digits and exponent, never by writing the number out. A larger body is refused before any of it is read (413, judged from `Content-Length`); one whose numbers take it over the limit is refused once parsed (413). A document read back can be slightly longer than what was sent, because the store returns the value in its own spacing and key order.
+- **Coffer keeps the JSON value, not its bytes.** Key order and white space are not preserved, and two documents are equal when their values are equal. Numbers keep their exact decimal value (they are never rounded to binary floating point). A string that contains the character `\u0000` is refused (400), because Postgres cannot store it. The same holds for anything else Postgres cannot store, or whose meaning JSON leaves open. Each of these is refused with 400:
+  - a lone surrogate escape such as `\ud800`, in a string or a key;
+  - a number that Postgres `numeric` cannot hold: more than 131,072 digits before the decimal point or 16,383 after it;
+  - a key given twice in one object (RFC 8259 leaves its meaning open, and Postgres would silently keep the last);
+  - `NaN` and `Infinity`, which are not JSON;
+  - a body that is not valid UTF-8, or that starts with a byte order mark;
+  - nesting deeper than 100 arrays and objects.
 
 ## 3. Tokens and scopes
 
@@ -97,7 +104,7 @@ A tombstone has `"deleted": true` and no `body`. A listing and a history leave `
 | `PUT /v1/docs/<document path>` | write | Adds a version (section 4) |
 | `DELETE /v1/docs/<document path>` | write | Adds a tombstone (needs `If-Match`) |
 | `GET /v1/docs/<collection path>` | read on the collection | `{"collection": "...", "documents": [...]}` without bodies. `?expand=1` includes each body. `?deleted=1` also lists documents whose newest version is a tombstone |
-| `GET /v1/history/<document path>` | read | `{"path": "...", "versions": [...]}`: every version without its body |
+| `GET /v1/history/<document path>` | read | `{"path": "...", "versions": [...], "next": ...}`: every version without its body, newest first, a page at a time (below) |
 | `GET /v1/backup?path=<p>&path=<q>` | read on every path | A backup file of the collections at or below each path (section 6). `&history=1` adds every version and needs admin |
 | `POST /v1/restore` | write on every document; admin to create collections | Loads a backup file (section 6). Options: `dry_run=1`, `skip_existing=1`, `no_create=1`, `force=1` |
 | `GET /v1/collections` | admin | Lists collections, including dropped ones |
@@ -124,14 +131,32 @@ A tombstone has `"deleted": true` and no `body`. A listing and a history leave `
 
 A token without the scope for a path gets 403 whether or not anything is there, so it cannot find out which documents exist.
 
-**Error codes a client can act on.** 404 comes as `not_found` (never existed), `deleted` (the newest version is a tombstone; the answer carries its `version` and `etag`) or `collection_dropped`. 412 is `version_conflict` with the `current` version's number, etag, time, writer and whether it is a tombstone. 409 is a collection path that clashes with another. 400 is invalid JSON, a body that is not an object, a `\u0000`, or a bad path.
+**Error codes a client can act on.** 404 comes as `not_found` (never existed), `deleted` (the newest version is a tombstone; the answer carries its `version` and `etag`) or `collection_dropped`. 412 is `version_conflict` with `current`: the current version in the document's shape without `body` (path, version, etag, time, writer, and `deleted` when it is a tombstone), or `null` when the document has no version. 409 is `collection_clash`, a collection path that clashes with another, with `collection` naming the existing one; and `not_dropped`, an undrop of a collection that is not dropped. 400 is `bad_request`, with a message that says which: invalid JSON, a body that is not an object, a `\u0000` or anything else of section 2 that cannot be stored, a bad path, a bad query or a bad conditional header. 403 for a scope is `forbidden`, and its answer is the same, byte for byte, whatever is or is not at the path. 428 is `precondition_required`, 411 `length_required`, 413 `too_large`, 429 `too_many_writes` and 507 `database_full`.
+
+**Answers that succeed.**
+- A put answers 201 when it created the document (with `If-None-Match: *`), and 200 otherwise.
+- A delete answers 200 with the tombstone's shape (`deleted: true`).
+- Both send the new etag in the `ETag` header, quoted, as a read does.
+- Creating a collection answers 201 with `{"path", "created_at", "dropped_at"}`. A drop and an undrop answer 200 with the same shape.
+- `GET /v1/collections` answers `{"collections": [...]}`. A collection listing gives its documents in path order.
+- `deleted` appears only on a tombstone.
+
+**A drop and an undrop in the wrong state.** Dropping a collection that is already dropped answers 404 `collection_dropped`, like every other call on it (section 4). Undropping one that is not dropped answers 409 `not_dropped`. Either call on a collection that does not exist answers 404 `not_found`.
+
+**History comes a page at a time**, newest first: `?limit=N` (100 by default, at most 1000) and `?before=V` (only versions below V). The answer carries `"next"`: the `before` of the next page, or `null` when there is none. A listing is not paged, since a collection holds tens of documents (section 1). With `expand=1` it is refused with 413 `too_large` when the bodies together would pass the restore file limit (16 MiB); the client then lists without `expand` and reads the documents one at a time. This is the same rule, with the same code, as a backup that is too large (section 6).
+
+**Queries, headers and bodies.**
+- A query parameter the call does not take, one given twice, or a bad value is 400. `version`, `before` and `limit` are whole numbers from 1 to 2,147,483,647 (and `limit` at most 1000); `expand` and `deleted` take `1` or `0`. A parameter that does not fit what the path turned out to be (`version` on a collection, `expand` or `deleted` on a document) is 400, decided after the scope. The two calls of step 1, health and whoami, ignore their query.
+- `If-Match` holds one etag, `<version>-<8 hexadecimal digits>`, after the optional quotes and `W/` are taken off. A list of etags, a malformed etag, both headers at once, `If-None-Match` with anything but `*`, and `If-None-Match` on a delete are refused with 400. They are checked with the body's syntax (step 6); 428 and 412 come at step 9.
+- A path of one segment on a put, a delete or a history is 400, since it can never be a document. A `GET` of one is a collection or a 404.
+- A call that takes a body (a put, creating a collection) needs `Content-Length`. Any `Transfer-Encoding` header is 411, and a malformed or repeated `Content-Length` is 400. Creating a collection takes the body `{"path": "..."}` and nothing else, at most the document limit in size. No `Content-Type` is required. A body sent with a `GET`, a delete or an undrop is ignored.
 
 **Error codes of the service itself.** An unknown address is 404 `not_found`, and a known address with another method is 405 `method_not_allowed` with `Allow`. 401 is `unauthorized` (section 3). A request that does not arrive whole within the service's request deadline (30 seconds, however slowly its bytes come) is 408 `request_timeout`. 503 is `busy` when every request slot is in use (the setting `max_connections`; the answer comes at once, with `Retry-After`), and `unavailable` when the database cannot be reached or gives no connection in time. 500 is `internal`, for a fault of the service.
 
 **Limits, all settings.** They exist so that a leaked token cannot fill the server's disk: every write adds a row that the API can never remove.
 - A document is at most 256 KiB, also each document inside a restore file, and a restore file at most 16 MiB (413).
-- A token may make 30 writes a minute (puts, deletes and mints together, and each document a restore would write), counted in memory; more get 429 with `Retry-After`, and a restore that would pass the limit is refused whole. Admin tokens are exempt.
-- When the database is larger than a set size (1 GiB by default, checked at most once a minute), every call that adds a row (a put, a delete, a restore, a mint, creating a collection) gets 507 until an admin makes room. Reads keep working, and so do the calls that add no row: revoking a token, dropping and undropping a collection. Making room is: revoke the token that caused it, delete its `versions` rows in SQL, and rewrite the table (`VACUUM FULL`), because Postgres does not give space back to the disk on a delete alone. The token's own row stays: it cannot be deleted while versions or tokens it minted point at it (section 7), and a revoked token is harmless.
+- A token may make 30 writes a minute (puts, deletes and mints together, and each document a restore would write), counted in memory; more get 429 with `Retry-After`, and a restore that would pass the limit is refused whole. Admin tokens are exempt. The minute is a sliding window of 60 seconds, and `Retry-After` is the whole seconds until a slot frees. Every write request that passes the limit checks takes a slot, whatever happens to it afterwards (a 400, 404 or 412 too), so a token that only hammers the database is throttled as well. A request refused with 429 or 507 takes none.
+- When the database is larger than a set size (1 GiB by default, measured with `pg_database_size` at most once a minute), every call that adds a row (a put, a delete, a restore, a mint, creating a collection) gets 507 until an admin makes room. Admin tokens are not exempt from this one. Reads keep working, and so do the calls that add no row: revoking a token, dropping and undropping a collection. Making room is: revoke the token that caused it, delete its `versions` rows in SQL, and rewrite the table (`VACUUM FULL`), because Postgres does not give space back to the disk on a delete alone. The token's own row stays: it cannot be deleted while versions or tokens it minted point at it (section 7), and a revoked token is harmless.
 
 ## 6. Backup and restore of collections
 
@@ -149,7 +174,7 @@ A token without the scope for a path gets 403 whether or not anything is there, 
 }
 ```
 
-Each document is in the shape of section 5. With `history=1` each document carries a `versions` list instead, every version in that same shape (a tombstone with its mark); and each collection carries `dropped_at` when it is dropped. A backup larger than 16 MiB is refused with a message that says to back up fewer paths at a time.
+Each document is in the shape of section 5. With `history=1` each document carries a `versions` list instead, every version in that same shape (a tombstone with its mark); and each collection carries `dropped_at` when it is dropped. A backup larger than 16 MiB is refused with 413 `too_large` and a message that says to back up fewer paths at a time. This is the same rule, with the same code, as a collection listing with `expand=1` (section 5).
 
 **Backup** needs `read` on every path it names (and `admin` when it includes history). A path may be one collection or a subtree such as `games`, which backs up every collection below it. Tombstoned documents and dropped collections are left out unless history is included.
 
@@ -279,7 +304,7 @@ Coffer is often used from a static web page that is served next to it. What foll
 Each step is one pull request. This list is kept true as steps land.
 
 1. **Skeleton and tokens** (built): settings, the server, the database tables with their grants, the migration runner, the test harness with its throwaway database, `GET /v1/health`, the first admin token command, token checking (with the minter rule), `GET /v1/whoami`, and the scope rules of section 3. Also the setting that says whether an instance serves admin, with its refusal of admin tokens (403 `admin_not_served`, section 8), brought forward from step 3 so that the token check is whole in one place. The limits of section 5 are settings already; they are enforced from step 2.
-2. **Collections and documents** (not built): creating, dropping and undropping collections; get, put, delete, listing and history of documents; etags and the version check with its race; the fixed order of checks, the error codes and the limits of section 5.
+2. **Collections and documents** (built): creating, dropping and undropping collections; get, put, delete, listing and history of documents; etags and the version check with its race; the fixed order of checks, the error codes and the limits of section 5. The choices this step made where the design had been silent are written into sections 2, 5, 6 and 7: what a document may hold and what its size measures, the answers and error codes, paging of history, the conditional headers, and how refused writes count.
 3. **Minting and instances** (not built): minting, listing and revoking tokens with the `mint` rules and the minter rule; the public and the admin instance (the setting and the refusal of admin tokens are built in step 1).
 4. **Backup, restore and the tool** (not built): backup with and without history, restore without history, and the `coffer` command line tool with `restore-version` and the directory form.
 5. **Loading a backup with history** (not built, and not scheduled: section 6 has its rules).

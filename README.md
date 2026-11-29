@@ -9,8 +9,9 @@ Coffer is a small versioned JSON document store: an HTTP service in front of Pos
 It is meant for small datasets that several people and programs edit, and that must have exactly one home.
 
 **Status: being built.** The design is in [`docs/design.md`](docs/design.md); its section 12 says what works today.
-Step 1 is built: the service starts, checks tokens and answers `GET /v1/health` and `GET /v1/whoami`. Documents,
-collections, minting over the API, backup and the `coffer` command line tool come in the next steps.
+Steps 1 and 2 are built: the service checks tokens, and stores collections and versioned documents with the version
+check and the limits of design.md §5. Minting tokens over the API, backup and restore, and the `coffer` command line
+tool come in the next steps.
 
 ## What it needs
 
@@ -66,7 +67,8 @@ python3 migrate.py "host=localhost dbname=coffer user=coffer_owner" --grant coff
 ```
 
 `migrate.py` needs only the standard library and `psql` (from `$PSQL` or the `PATH`). It checks the schema `public`
-first (above). Each migration runs in one transaction together with the row that records it, an applied migration that has changed since is refused, and the
+first (above), and refuses while another session is still creating something in `public`, or when it is not run by the
+database's owner (it then says to run it as the owner). Each migration runs in one transaction together with the row that records it, an applied migration that has changed since is refused, and the
 grants leave the login with exactly the rights of `db/grants.sql`, taking back anything else it held on the three
 tables and refusing a login that could reach more.
 
@@ -90,10 +92,10 @@ does a connection string with a password in it.
 | `listen_address` | yes | | address to listen on |
 | `listen_port` | yes | | port to listen on (0 picks a free one, which the start-up log line names) |
 | `serves_admin` | yes | | `true` on the admin instance, `false` on a public one, which answers any token with the `admin` scope with 403 `admin_not_served` (design.md §8). No default, so a public instance never serves admin by omission |
-| `max_document_bytes` | no | 262144 (256 KiB) | largest document (design.md §5; enforced from step 2) |
-| `max_restore_bytes` | no | 16777216 (16 MiB) | largest restore file (§5; from step 2) |
-| `writes_per_minute` | no | 30 | writes a non-admin token may make per minute (§5; from step 2) |
-| `max_database_bytes` | no | 1073741824 (1 GiB) | database size above which calls that add a row get 507 (§5; from step 2) |
+| `max_document_bytes` | no | 262144 (256 KiB) | largest document, counting each number written out in full (design.md §2, §5); also the largest body of creating a collection |
+| `max_restore_bytes` | no | 16777216 (16 MiB) | largest restore file (§5, step 4), and the most a listing with `expand=1` may return |
+| `writes_per_minute` | no | 30 | writes a non-admin token may make in any 60 seconds, counted per instance in memory (§5) |
+| `max_database_bytes` | no | 1073741824 (1 GiB) | database size above which calls that add a row get 507, admin included; measured at most once a minute (§5) |
 | `pool_size` | no | 8 | database connections the service keeps open at most |
 | `max_connections` | no | 32 | requests served at once; one more gets 503 `busy` at once |
 
@@ -125,6 +127,54 @@ In front of a public instance put a reverse proxy (design.md §8) that:
 
 Back the database up as well.
 
+## Using it: collections and documents
+
+The whole API is in design.md §5; this is what a client author needs first. Every call sends
+`Authorization: Bearer <token>`. An admin makes a collection; then documents in it are read and written with tokens
+scoped to it (design.md §3).
+
+```sh
+# As an admin: create a collection (201), list collections, drop one and bring it back.
+curl -X POST -H "Authorization: Bearer $ADMIN" -d '{"path": "games/sheets"}' http://localhost:8080/v1/collections
+curl -H "Authorization: Bearer $ADMIN" http://localhost:8080/v1/collections
+curl -X DELETE -H "Authorization: Bearer $ADMIN" http://localhost:8080/v1/collections/games/sheets
+curl -X POST -H "Authorization: Bearer $ADMIN" http://localhost:8080/v1/collections/games/sheets/undrop
+
+# Create a document (201), read it, change it from the etag it was read at, delete it.
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'If-None-Match: *' -d '{"hp": 7}' \
+     http://localhost:8080/v1/docs/games/sheets/alice
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/docs/games/sheets/alice
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H 'If-Match: "1-3fa9c2e1"' -d '{"hp": 6}' \
+     http://localhost:8080/v1/docs/games/sheets/alice
+curl -X DELETE -H "Authorization: Bearer $TOKEN" -H 'If-Match: "2-0b1c2d3e"' \
+     http://localhost:8080/v1/docs/games/sheets/alice
+
+# The collection's documents (add ?expand=1 for bodies, ?deleted=1 for deleted ones), and one document's history.
+curl -H "Authorization: Bearer $TOKEN" http://localhost:8080/v1/docs/games/sheets
+curl -H "Authorization: Bearer $TOKEN" 'http://localhost:8080/v1/history/games/sheets/alice?limit=20'
+```
+
+What a client must handle:
+
+- **Every write names the version it is based on.** Send `If-Match` with the etag you read, or `If-None-Match: *` to
+  create. Neither gets 428. If someone saved in between, you get 412 `version_conflict` with `current` (what is there
+  now) and nothing is written: show the user the difference rather than writing again blindly. Read the etag from the
+  JSON, not the `ETag` header, which a proxy may rewrite.
+- **Coffer keeps the value, not the text** (design.md §2): key order and spacing come back in the store's own form,
+  so compare documents as values. A document must be a JSON object: no key twice, no `\u0000`, nesting at most 100
+  deep, and at most 256 KiB, counting each number written out in full.
+- **404 says why**: `not_found`, `deleted` (with the tombstone's `version` and `etag`; `If-None-Match: *` creates the
+  document again), or `collection_dropped`.
+- **A token without the scope gets 403 `forbidden`** whether or not anything is at the path.
+- **Limits** (design.md §5): 413 for a document that is too large, 429 `too_many_writes` with `Retry-After` after a
+  token's writes a minute (every write request counts, refused ones too), and 507 `database_full` when the database
+  has passed its size limit.
+- **History is paged**, newest first: follow `next` with `?before=<next>`.
+
+An operator whose database has passed `max_database_bytes` makes room as design.md §5 says: revoke the token that
+caused it, delete its `versions` rows in SQL as the owner, and run `VACUUM FULL` on `versions`. The service measures
+the size at most once a minute, so writes resume within a minute.
+
 ## The first admin token
 
 On the server, with the service's own settings file:
@@ -134,7 +184,8 @@ On the server, with the service's own settings file:
 ```
 
 It connects as the service login (which may add rows to `tokens`), so it needs nothing the service does not, and it
-first makes the same check of the login as the service's start. It prints the token's secret once, alone on standard output, and the token's id on standard error. Only the secret's
+first makes the same check of the login as the service's start. Until step 3 adds minting over the API, a token with
+narrower scopes is made the same way only in the tests (`tests/harness.py`). It prints the token's secret once, alone on standard output, and the token's id on standard error. Only the secret's
 SHA-256 hash is stored, so a secret that is lost cannot be shown again: run the command again for a new admin token.
 Every token after the first is meant to be minted over the API (step 3 of design.md §12).
 

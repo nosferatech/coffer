@@ -73,6 +73,7 @@ class Version:
     kind: str                     # 'put' or 'delete'
     written_at: datetime
     writer: str
+    writer_id: Optional[str]      # the writing token's id; None for a version written by no token (a restore)
     body: Optional[str] = None    # the JSON text, when it was read
 
     @property
@@ -84,10 +85,11 @@ class Version:
         return self.kind == "delete"
 
     def envelope(self, with_body: bool = False) -> Dict[str, Any]:
-        """The document's shape of §5: path, version, etag, written_at, writer; `deleted` on a tombstone; `body` when
-        asked for and there is one."""
+        """The document's shape of §5: path, version, etag, written_at, writer, writer_id; `deleted` on a tombstone;
+        `body` when asked for and there is one."""
         out: Dict[str, Any] = {"path": self.path, "version": self.version, "etag": self.etag,
-                               "written_at": iso(self.written_at), "writer": self.writer}
+                               "written_at": iso(self.written_at), "writer": self.writer,
+                               "writer_id": self.writer_id}
         if self.deleted:
             out["deleted"] = True
         elif with_body and self.body is not None:
@@ -95,7 +97,7 @@ class Version:
         return out
 
 
-_COLUMNS = "path, version, write_id, kind, written_at, writer"
+_COLUMNS = "path, version, write_id, kind, written_at, writer, token_id"
 
 
 def _version(row: Tuple[Any, ...]) -> Version:
@@ -181,7 +183,7 @@ def listing(conn: Any, collection: str, include_deleted: bool, with_bodies: bool
     `include_deleted`. Streamed, so a caller can stop when the bodies grow too large."""
     body = ", v.body::text" if with_bodies else ""
     # The paths below `collection/`: from 'c/' up to 'c0' ('0' follows '/' in ASCII), one segment only.
-    sql = (f"select v.path, v.version, v.write_id, v.kind, v.written_at, v.writer{body} "
+    sql = (f"select v.path, v.version, v.write_id, v.kind, v.written_at, v.writer, v.token_id{body} "
            "from (select path, max(version) as version from versions "
            "      where path > %(c)s || '/' and path < %(c)s || '0' "
            "        and strpos(substr(path, length(%(c)s) + 2), '/') = 0 group by path) n "
@@ -266,7 +268,7 @@ def write(conn: Any, path: str, body: Optional[str], condition: Optional[Conditi
         # A backstop behind values.document: Postgres refused the value. Its message quotes the body, so it is
         # neither logged nor passed on (§8: the service never logs a document's body).
         raise ApiError(400, "bad_request", "the body holds a value that cannot be stored") from None
-    return (Version(path, number, write_id, "delete" if is_delete else "put", written_at, writer),
+    return (Version(path, number, write_id, "delete" if is_delete else "put", written_at, writer, token_id),
             condition.create and not is_delete)
 
 

@@ -25,8 +25,9 @@ class PutAndGetTest(DocsTestCase):
         # body"; "The etag is also sent as the HTTP ETag header".
         status, headers, answer = self.put("games/sheets/alice", {"hp": 7}, create=True)
         self.assertEqual(status, 201)
-        self.assertEqual(sorted(answer), ["etag", "path", "version", "writer", "written_at"])
-        self.assertEqual((answer["path"], answer["version"], answer["writer"]), ("games/sheets/alice", 1, "Operator"))
+        self.assertEqual(sorted(answer), ["etag", "path", "version", "writer", "writer_id", "written_at"])
+        self.assertEqual((answer["path"], answer["version"], answer["writer"], answer["writer_id"]),
+                         ("games/sheets/alice", 1, "Operator", self.admin_id))
         self.assertRegex(answer["etag"], ETAG)
         self.assertTrue(answer["etag"].startswith("1-"))
         self.assertRegex(answer["written_at"], WHEN)
@@ -225,7 +226,7 @@ class VersionCheckTest(DocsTestCase):
         status, _, second = self.put("games/sheets/alice", {"n": 2}, etag=first)
         self.assertEqual(status, 200)
         self.assertConflict(self.put("games/sheets/alice", {"n": 3}, etag=first),
-                            {k: second[k] for k in ("path", "version", "etag", "written_at", "writer")})
+                            {k: second[k] for k in ("path", "version", "etag", "written_at", "writer", "writer_id")})
         self.assertEqual(self.get("games/sheets/alice")[2]["body"], {"n": 2})
         self.assertEqual(self.as_owner("select count(*) from versions"), [(2,)])
 
@@ -292,7 +293,7 @@ class DeleteTest(DocsTestCase):
         etag = self.created("games/sheets/alice", {"n": 1})
         status, headers, tomb = self.delete("games/sheets/alice", etag)
         self.assertEqual(status, 200)
-        self.assertEqual(sorted(tomb), ["deleted", "etag", "path", "version", "writer", "written_at"])
+        self.assertEqual(sorted(tomb), ["deleted", "etag", "path", "version", "writer", "writer_id", "written_at"])
         self.assertEqual((tomb["version"], tomb["deleted"]), (2, True))
         self.assertEqual(headers["etag"], '"%s"' % tomb["etag"])
         status, _, body = self.get("games/sheets/alice")
@@ -373,7 +374,7 @@ class ListingTest(DocsTestCase):
         self.assertEqual(body["collection"], "games/sheets")
         self.assertEqual([(d["path"], d["etag"]) for d in body["documents"]],
                          [("games/sheets/alice", self.etags["alice"]), ("games/sheets/carol", self.etags["carol"])])
-        self.assertTrue(all(sorted(d) == ["etag", "path", "version", "writer", "written_at"]
+        self.assertTrue(all(sorted(d) == ["etag", "path", "version", "writer", "writer_id", "written_at"]
                             for d in body["documents"]))
 
     def test_expand_includes_each_body(self):
@@ -402,6 +403,48 @@ class ListingTest(DocsTestCase):
                                    token=self.admin)[0], 404)
 
 
+class WriterIdTest(DocsTestCase):
+    """Ruling (design.md §3, §4): a label is chosen by whoever minted the token and is not verified, so every place a
+    version is shown carries `writer_id`, the writing token's id, next to `writer`; `null` for a version written by
+    no token."""
+
+    def test_writer_id_names_the_token_wherever_a_version_is_shown(self):
+        self.create("games/sheets")
+        org = self.call("POST", "/v1/tokens", token=self.admin,
+                        body={"label": "Organiser", "scopes": ["write:games/sheets", "mint:games/sheets"]})[2]
+        fake = self.call("POST", "/v1/tokens", token=org["token"],
+                         body={"label": "Operator", "scopes": ["write:games/sheets/alice"]})[2]
+        etag = self.created("games/sheets/alice", {"n": 1})                       # by the real admin, "Operator"
+        status, _, mine = self.put("games/sheets/alice", {"n": 2}, token=fake["token"], etag=etag)
+        self.assertEqual((status, mine["writer"], mine["writer_id"]), (200, "Operator", fake["id"]))
+        self.assertEqual(self.get("games/sheets/alice")[2]["writer_id"], fake["id"])
+        listed = self.call("GET", "/v1/docs/games/sheets", token=self.admin)[2]["documents"]
+        self.assertEqual([d["writer_id"] for d in listed], [fake["id"]])
+        expanded = self.call("GET", "/v1/docs/games/sheets?expand=1", token=self.admin)[2]["documents"]
+        self.assertEqual([d["writer_id"] for d in expanded], [fake["id"]])
+        history = self.call("GET", "/v1/history/games/sheets/alice", token=self.admin)[2]["versions"]
+        self.assertEqual([(v["writer"], v["writer_id"]) for v in history],
+                         [("Operator", fake["id"]), ("Operator", self.admin_id)])
+        status, _, conflict = self.put("games/sheets/alice", {"n": 3}, etag=etag)
+        self.assertEqual((status, conflict["current"]["writer_id"]), (412, fake["id"]))
+        old = self.call("GET", "/v1/docs/games/sheets/alice?version=1", token=self.admin)[2]
+        self.assertEqual(old["writer_id"], self.admin_id)
+        status, _, tomb = self.delete("games/sheets/alice", mine["etag"], token=fake["token"])
+        self.assertEqual((status, tomb["writer_id"]), (200, fake["id"]))
+
+    def test_a_version_written_by_no_token_has_a_null_writer_id(self):
+        # As a restore will write them (§7: token_id "empty for a version loaded from a backup").
+        self.create("games/sheets")
+        self.as_owner("insert into versions (path, version, write_id, body, kind, token_id, writer) values "
+                      "('games/sheets/old', 1, '0123abcd', '{}', 'put', null, 'Restored')")
+        for answer in (self.get("games/sheets/old")[2],
+                       self.call("GET", "/v1/docs/games/sheets", token=self.admin)[2]["documents"][0],
+                       self.call("GET", "/v1/history/games/sheets/old", token=self.admin)[2]["versions"][0]):
+            self.assertEqual((answer["writer"], answer["writer_id"]), ("Restored", None))
+        status, _, conflict = self.put("games/sheets/old", {}, create=True)
+        self.assertEqual((status, conflict["current"]["writer_id"]), (412, None))
+
+
 class ExpandCapTest(DocsTestCase):
     """§5: a listing answer larger than max_restore_bytes, with or without expand=1, is refused with 413 too_large,
     the rule of a backup that is too large (§6)."""
@@ -428,12 +471,17 @@ class ExpandCapTest(DocsTestCase):
                 break
             size = len(json.dumps(body, ensure_ascii=False, separators=(",", ":")).encode())
             self.assertLessEqual(size, 1024)
+            last = body["documents"][-1] if body["documents"] else None
             self.created(f"games/sheets/doc-{n:03}", {})
             n += 1
         self.assertEqual((status, body["error"]), (413, "too_large"))
         self.assertGreater(n, 3)
-        # The answer that was refused would have passed the cap; the one before it did not.
-        self.assertGreater(size + 130, 1024)
+        # The answer that was refused would have been the last one that passed plus one more entry of the same
+        # length (each entry carries writer and writer_id; the paths differ only in their number) and a comma: over
+        # the cap, counted to the byte.
+        entry = len(json.dumps(last, ensure_ascii=False, separators=(",", ":")).encode())
+        self.assertIn('"writer_id":"%s"' % self.admin_id, json.dumps(last, separators=(",", ":")))
+        self.assertGreater(size + entry + 1, 1024)
 
     def test_the_cap_counts_the_answer_to_the_byte(self):
         # With a writer whose label is not ASCII (characters and bytes differ): the cap set to the answer's exact

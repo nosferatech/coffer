@@ -1,4 +1,5 @@
-"""Two limits of design.md §5, kept in memory by each instance: writes per minute per token, and the database's size.
+"""Three limits of design.md §5, kept in memory by each instance: writes per minute per token, the database's size,
+and the bulk calls (backups and restores) in flight.
 
 Both take their clock as an argument (`time.monotonic` by default), so tests move time instead of waiting.
 """
@@ -8,7 +9,7 @@ import math
 import threading
 import time
 from collections import deque
-from typing import Callable, Deque, Dict, Optional
+from typing import Callable, Deque, Dict, List, Optional, Set
 
 WINDOW = 60.0           # seconds: the rate limit's sliding window
 SIZE_EVERY = 60.0       # seconds: the database's size is measured at most this often
@@ -24,9 +25,10 @@ class RateLimiter:
         self._lock = threading.Lock()
         self._seen: Dict[str, Deque[float]] = {}
 
-    def take(self, key: str, n: int = 1, record: bool = True) -> Optional[int]:
-        """None when `key` may make `n` more writes now (and, with `record`, counts them); otherwise the whole
-        seconds until it may (at least 1), and nothing is counted. All or nothing: `n` writes fit or none do."""
+    def take(self, key: str, n: int = 1, record: bool = True, stamps: Optional[List[float]] = None) -> Optional[int]:
+        """None when `key` may make `n` more writes now (and, with `record`, counts them, adding the moment they are
+        counted at to `stamps` when it is given); otherwise the whole seconds until it may (at least 1), and nothing
+        is counted. All or nothing: `n` writes fit or none do."""
         with self._lock:
             now = self.clock()
             if len(self._seen) > 4096:
@@ -46,13 +48,46 @@ class RateLimiter:
                 if times is None:
                     times = self._seen[key] = deque()
                 times.extend([now] * n)
+                if stamps is not None:
+                    stamps.append(now)
             elif times is not None and not times:
                 del self._seen[key]
             return None
 
+    def give_back(self, key: str, at: float) -> None:
+        """Uncount one write `key` was counted for at the moment `at` (a stamp `take` gave): for a request refused
+        later by a limit whose refusal takes no slot (503 `busy`, §5)."""
+        with self._lock:
+            times = self._seen.get(key)
+            if times is not None and at in times:
+                times.remove(at)
+
     def _sweep(self, now: float) -> None:
         for key in [k for k, t in self._seen.items() if not t or t[-1] <= now - self.window]:
             del self._seen[key]
+
+
+class BulkGuard:
+    """At most `limit` bulk calls (backups and restores, dry runs included) in flight in this instance, and at most one
+    per token (§5). A call that would pass either is refused at once. The set holds only the tokens with a call in
+    flight, so its size is the number of calls in flight and it cannot grow past `limit`."""
+
+    def __init__(self, limit: int):
+        self.limit = limit
+        self._lock = threading.Lock()
+        self._in_flight: Set[str] = set()
+
+    def enter(self, token_id: str) -> bool:
+        """True, and the call counted, when there is room for it; False otherwise, and nothing counted."""
+        with self._lock:
+            if token_id in self._in_flight or len(self._in_flight) >= self.limit:
+                return False
+            self._in_flight.add(token_id)
+            return True
+
+    def leave(self, token_id: str) -> None:
+        with self._lock:
+            self._in_flight.discard(token_id)
 
 
 class SizeGuard:

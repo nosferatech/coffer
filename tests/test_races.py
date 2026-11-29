@@ -494,6 +494,223 @@ class TokenRaceTest(RaceTestCase):
         self.assert_no_transaction_left_open()
 
 
+def restore_file(*documents: Tuple[str, Any], etags: Any = None) -> dict:
+    """A restore file of the documents (path, body), grouped by collection, in the order given."""
+    collections: dict = {}
+    for path, body in documents:
+        d = {"path": path, "body": body}
+        if etags and path in etags:
+            d["etag"] = etags[path]
+        collections.setdefault(path.rpartition("/")[0], []).append(d)
+    return {"format": "coffer-backup/1", "collections": [{"path": c, "documents": ds} for c, ds in collections.items()]}
+
+
+class RestoreRaceTest(RaceTestCase):
+    """A restore against concurrent writes (design.md §4, §6, and the concurrency plan in §6): it locks the rows of
+    the collections it names FOR SHARE, as a document write does, and numbers each new version from the newest it
+    read, so the outcome is always one of the designed ones: it commits whole, or it is undone whole and answers 409
+    with the document in conflict. Never two rows with one version, never a half-applied restore, never a 500,
+    never a pooled connection left in a transaction."""
+
+    def setUp(self):
+        super().setUp()
+        self.create("games")
+        self.etag = self.created("games/a", {"n": 1})
+        # A token has one bulk call in flight at a time (§5): two restores at once need two tokens.
+        _, self.admin2 = self.make_token(["admin"], "Second operator")
+
+    def restore(self, body: dict, token: str = None) -> Tuple[int, Any, Any]:
+        return self.call("POST", "/v1/restore", token=token or self.admin, body=body)
+
+    def no_transaction_left_open(self) -> None:
+        self.assertEqual(self.cluster.sql(self.dbname, "select count(*) from pg_stat_activity where "
+                                          f"usename = '{SERVICE}' and state like 'idle in transaction%'"), [(0,)])
+
+    def held_insert(self, path: str, version: int) -> psycopg.Connection:
+        other = self.held()
+        other.execute("insert into versions (path, version, write_id, body, kind, token_id, writer) values "
+                      "(%s, %s, 'abcdef01', '{\"n\": \"other\"}', 'put', %s, 'Other')", (path, version, self.admin_id))
+        return other
+
+    def test_a_restore_that_loses_to_a_write_held_open_is_undone_whole_with_409(self):
+        # The restore read version 1, names it, and adds version 2 of games/a, a new document and a collection; a
+        # put of version 2 is held open. When it commits, the restore's insert fails on the key: nothing of it stays.
+        other = self.held_insert("games/a", 2)
+        before = self.as_owner("select count(*) from versions")
+        q = self.in_thread(lambda: self.restore(restore_file(("games/new", {"x": 1}), ("games/a", {"n": "mine"}),
+                                                             ("fresh/b", {}), etags={"games/a": self.etag})))
+        self.wait_for_waiters(1)
+        other.commit()
+        status, _, body = self.result(q)
+        self.assertEqual((status, body["error"]), (409, "restore_stopped"), body)
+        report = body["report"]
+        self.assertEqual([(c["path"], c["current"]["etag"]) for c in report["documents"]["conflicts"]],
+                         [("games/a", "2-abcdef01")])
+        self.assertEqual(report["documents"]["updated"], [])
+        self.assertEqual(self.as_owner("select count(*) from versions"), [(before[0][0] + 1,)])
+        self.assertEqual(self.as_owner("select path from collections order by path"), [("games",)])
+        self.no_transaction_left_open()
+
+    def test_a_restore_waiting_on_a_write_that_rolls_back_goes_through(self):
+        other = self.held_insert("games/a", 2)
+        q = self.in_thread(lambda: self.restore(restore_file(("games/a", {"n": "mine"}), etags={"games/a": self.etag})))
+        self.wait_for_waiters(1)
+        other.rollback()
+        status, _, body = self.result(q)
+        self.assertEqual((status, body["documents"]["updated"]), (200, ["games/a"]))
+        self.assertEqual(self.get("games/a")[2]["body"], {"n": "mine"})
+
+    def test_a_restore_waits_for_a_drop_in_progress_and_then_stops(self):
+        drop = self.held()
+        drop.execute("update collections set dropped_at = now() where path = 'games'")
+        q = self.in_thread(lambda: self.restore(restore_file(("games/a", {"n": 2}), etags={"games/a": self.etag})))
+        self.wait_for_waiters(1)
+        drop.commit()
+        status, _, body = self.result(q)
+        self.assertEqual((status, body["report"]["collections"]["dropped"]), (409, ["games"]))
+        self.assertEqual(self.as_owner("select count(*) from versions"), [(1,)])
+
+    def test_a_restore_waiting_on_a_drop_that_is_undone_goes_through(self):
+        drop = self.held()
+        drop.execute("update collections set dropped_at = now() where path = 'games'")
+        q = self.in_thread(lambda: self.restore(restore_file(("games/a", {"n": 2}), etags={"games/a": self.etag})))
+        self.wait_for_waiters(1)
+        drop.rollback()
+        self.assertEqual(self.result(q)[0], 200)
+
+    def test_a_drop_waits_for_a_restore_in_progress(self):
+        # The restore is held at its insert (a lock on versions); the drop must wait for its share lock on the
+        # collection's row, and lands after it.
+        gate = self.held()
+        gate.execute("lock table versions in share mode")
+        restore = self.in_thread(lambda: self.restore(restore_file(("games/a", {"n": 2}), ("games/b", {}),
+                                                                   etags={"games/a": self.etag})))
+        self.wait_for_waiters(1)
+        drop = self.in_thread(lambda: self.call("DELETE", "/v1/collections/games", token=self.admin))
+        self.wait_for_waiters(2)
+        gate.commit()
+        self.assertEqual(self.result(restore)[0], 200)
+        self.assertEqual(self.result(drop)[0], 200)
+        self.assertEqual(self.as_owner("select bool_and(v.written_at < c.dropped_at) from versions v, collections c "
+                                       "where v.version = 2 or v.path = 'games/b'"), [(True,)])
+
+    def test_two_restores_of_the_same_documents_in_opposite_orders_one_wins_and_neither_deadlocks(self):
+        # Both read the same versions and are held at their inserts. The files name the documents in opposite
+        # orders; the restores insert in path order, so the second waits on the first's first row and never holds
+        # a row the first needs. When the first commits, the second fails on the key: 409, nothing of it written.
+        self.created("games/b", {"n": 1})
+        etags = {"games/a": self.etag, "games/b": self.get("games/b")[2]["etag"]}
+        gate = self.held()
+        gate.execute("lock table versions in share mode")
+        one = self.in_thread(lambda: self.restore(restore_file(("games/a", {"w": 1}), ("games/b", {"w": 1}),
+                                                               ("games/c", {"w": 1}), etags=etags)))
+        two = self.in_thread(lambda: self.restore(restore_file(("games/c", {"w": 2}), ("games/b", {"w": 2}),
+                                                               ("games/a", {"w": 2}), etags=etags), self.admin2))
+        self.wait_for_waiters(2)
+        gate.commit()
+        answers = sorted([self.result(one), self.result(two)], key=lambda a: a[0])
+        self.assertEqual([a[0] for a in answers], [200, 409], answers)
+        winner = answers[0][2]
+        bodies = {self.get(p)[2]["body"]["w"] for p in ("games/a", "games/b", "games/c")}
+        self.assertEqual(len(bodies), 1)                     # all three from one restore, none from the other
+        self.assertEqual(self.as_owner("select count(*), count(distinct (path, version)) from versions"), [(5, 5)])
+        self.assertEqual(sorted(winner["documents"]["updated"]), ["games/a", "games/b"])
+        self.no_transaction_left_open()
+
+    def test_a_restore_creating_a_collection_and_a_creation_of_it_serialise(self):
+        # Creation takes the one advisory lock (§4); the restore takes it before it creates, and reads the
+        # collections again under it. Whichever is first, the other sees it: a creation after the restore answers
+        # 409; a restore after the creation finds the collection there and writes into it.
+        for first in ("create", "restore"):
+            with self.subTest(first=first):
+                path = "first-" + first
+                gate = self.held()
+                gate.execute("lock table collections in share mode")
+                create = lambda: self.call("POST", "/v1/collections", token=self.admin, body={"path": path})
+                restore = lambda: self.restore(restore_file((path + "/x", {})))
+                q1 = self.in_thread(create if first == "create" else restore)
+                self.wait_for_waiters(1)
+                q2 = self.in_thread(restore if first == "create" else create)
+                self.wait_for_waiters(2)
+                gate.commit()
+                a1, a2 = self.result(q1), self.result(q2)
+                if first == "create":
+                    self.assertEqual((a1[0], a2[0]), (201, 200))
+                    self.assertEqual((a2[2]["collections"]["created"], a2[2]["documents"]["created"]),
+                                     ([], [path + "/x"]))
+                else:
+                    self.assertEqual((a1[0], a2[0], a2[2]["error"]), (200, 409, "collection_clash"))
+                self.assertEqual(self.as_owner("select count(*) from collections where path = %s", (path,)), [(1,)])
+
+    def test_a_restore_creating_a_nested_path_while_its_parent_is_created_is_a_clash(self):
+        gate = self.held()
+        gate.execute("lock table collections in share mode")
+        create = self.in_thread(lambda: self.call("POST", "/v1/collections", token=self.admin, body={"path": "top"}))
+        self.wait_for_waiters(1)
+        restore = self.in_thread(lambda: self.restore(restore_file(("top/sub/x", {}))))
+        self.wait_for_waiters(2)
+        gate.commit()
+        self.assertEqual(self.result(create)[0], 201)
+        status, _, body = self.result(restore)
+        self.assertEqual((status, body["report"]["collections"]["clash"]),
+                         (409, [{"path": "top/sub", "collection": "top"}]))
+
+    def test_a_collection_inserted_in_sql_meanwhile_undoes_the_restore(self):
+        # An admin's insert in SQL takes no advisory lock: the primary key stops the restore's row, and the restore
+        # is undone whole and answers 409 naming the clash, not 500.
+        other = self.held()
+        other.execute("insert into collections (path) values ('sqlmade')")
+        q = self.in_thread(lambda: self.restore(restore_file(("sqlmade/x", {}), ("games/b", {}))))
+        self.wait_for_waiters(1)
+        other.commit()
+        status, _, body = self.result(q)
+        self.assertEqual((status, body["report"]["collections"]["clash"]),
+                         (409, [{"path": "sqlmade", "collection": "sqlmade"}]))
+        self.assertEqual(self.as_owner("select count(*) from versions where path = 'games/b'"), [(0,)])
+        self.no_transaction_left_open()
+
+    def test_restores_puts_deletes_and_drops_racing_for_real(self):
+        # Never a 500, never two rows with one version, and every restore either whole or not at all.
+        for r in range(12):
+            etag = self.get("games/a")[2]["etag"]
+            f = restore_file(("games/a", {"r": r}), ("games/n%d" % r, {"r": r}), etags={"games/a": etag})
+            q_restore = self.in_thread(lambda: self.restore(f))
+            q_restore2 = self.in_thread(lambda: self.restore(f, self.admin2))
+            q_put = self.in_thread(lambda: self.put("games/a", {"put": r}, etag=etag))
+            answers = [self.result(q) for q in (q_restore, q_restore2, q_put)]
+            for status, _, body in answers[:2]:
+                self.assertIn(status, (200, 409), body)
+            self.assertIn(answers[2][0], (200, 412))
+            created = self.as_owner("select count(*) from versions where path = %s", ("games/n%d" % r,))[0][0]
+            self.assertEqual(created, 1 if any(a[0] == 200 for a in answers[:2]) else 0)
+            if r % 4 == 3:
+                q_drop = self.in_thread(lambda: self.call("DELETE", "/v1/collections/games", token=self.admin))
+                q_r = self.in_thread(lambda: self.restore(restore_file(("games/z%d" % r, {}))))
+                self.assertEqual(self.result(q_drop)[0], 200)
+                self.assertIn(self.result(q_r)[0], (200, 409))
+                self.assertEqual(self.call("POST", "/v1/collections/games/undrop", token=self.admin)[0], 200)
+        self.assertEqual(self.as_owner("select count(*) = count(distinct (path, version)) from versions"), [(True,)])
+        self.no_transaction_left_open()
+
+
+class RestoreInsertOrderTest(RaceTestCase):
+    """§6: a restore inserts its versions in path order, whatever the order of the file, so two restores of the same
+    documents never wait on each other's rows in opposite orders (which would deadlock). Whether two racing restores
+    interleave row by row is up to the scheduler, so the order is read from the table instead: in this test's fresh
+    database the rows of the one restore go onto the first page of `versions` in the order they were inserted, which
+    their `ctid` gives."""
+
+    def test_the_versions_go_in_in_path_order(self):
+        self.create("games")
+        names = ["games/e", "games/a", "games/d", "games/b", "games/c"]
+        status, _, body = self.call("POST", "/v1/restore", token=self.admin, body=restore_file(
+            *[(n, {"n": n}) for n in names]))
+        self.assertEqual(status, 200, body)
+        rows = self.as_owner("select path, (ctid::text::point)[0] from versions order by ctid")
+        self.assertEqual({page for _, page in rows}, {0})
+        self.assertEqual([path for path, _ in rows], sorted(names))
+
+
 class TokenLockTimeoutTest(RaceTestCase):
     """A mint waiting on a row held by another session is bound by the statement limit every call of the service has
     (server.STATEMENT_TIMEOUT, set short here): it answers 503 and gives its connection back, outside a
@@ -558,6 +775,9 @@ class SynchronousCommitTest(RaceTestCase):
             "undrop": lambda: self.call("POST", "/v1/collections/games/undrop", token=self.admin),
             "mint": lambda: self.call("POST", "/v1/tokens", token=self.admin,
                                       body={"label": "x", "scopes": ["read:games"]}),
+            "restore": lambda: self.call("POST", "/v1/restore", token=self.admin, body={
+                "format": "coffer-backup/1", "collections": [{"path": "notes", "documents": [
+                    {"path": "notes/a", "body": {}}]}]}),
             "revoke": lambda: self.call("DELETE", "/v1/tokens/" + self.admin_id, token=self.admin),
         }
         for name, action in writes.items():

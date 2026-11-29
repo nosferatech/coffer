@@ -10,8 +10,9 @@ It is meant for small datasets that several people and programs edit, and that m
 
 **Status: being built.** The design is in [`docs/design.md`](docs/design.md); its section 12 says what works today.
 Steps 1 to 3 are built: the service checks tokens, stores collections and versioned documents with the version check
-and the limits of design.md §5, and mints, lists and revokes tokens over the API. The `coffer` command line tool
-is built except for its `backup` and `restore` commands, which come with backup and restore in the next step.
+and the limits of design.md §5, and mints, lists and revokes tokens over the API. Of step 4, the service's backup and
+restore calls (design.md §6) and the `coffer` command line tool are built, except for the tool's `backup` and
+`restore` commands, which come next.
 
 ## What it needs
 
@@ -111,11 +112,20 @@ does a connection string with a password in it.
 | `listen_port` | yes | | port to listen on (0 picks a free one, which the start-up log line names) |
 | `serves_admin` | yes | | `true` on the admin instance, `false` on a public one, which answers any token with the `admin` scope with 403 `admin_not_served` (design.md §8). No default, so a public instance never serves admin by omission |
 | `max_document_bytes` | no | 262144 (256 KiB) | largest document, both as sent and as stored (design.md §2, §5); also the largest body of creating a collection |
-| `max_restore_bytes` | no | 16777216 (16 MiB) | largest restore file (§5, step 4), and the largest listing answer |
+| `max_restore_bytes` | no | 16777216 (16 MiB) | largest restore file, and the largest backup and listing answer (design.md §5, §6) |
+| `max_restore_documents` | no | 10000 | most collection entries and documents together in one restore file, and in one backup, so that every backup can be restored (design.md §6) |
+| `max_bulk_requests` | no | 2 | backups and restores (dry runs included) in flight at once in an instance; a token may have one at a time; one more gets 503 `busy` once its body has arrived (design.md §5) |
 | `writes_per_minute` | no | 30 | writes a non-admin token may make in any 60 seconds, counted per instance in memory (§5) |
 | `max_database_bytes` | no | 1073741824 (1 GiB) | database size above which calls that add a row get 507, admin included; measured at most once a minute (§5) |
 | `pool_size` | no | 8 | database connections the service keeps open at most |
 | `max_connections` | no | 32 | requests served at once; one more gets 503 `busy` at once |
+
+A restore in flight costs up to about 30 MiB for a 16 MiB file, a hostile one included (it is refused as soon as a
+field or a body passes its bound); a backup or a listing holds its answer about twice over while it is built, up to
+about 32 MiB. `max_bulk_requests` bounds backups and restores together (about 65 MiB with the default 2). Listings,
+answers being sent and bodies still being received (each at most `max_restore_bytes`) are bounded by
+`max_connections` (up to about 1 GiB with the default 32 at worst). Size these and `max_restore_bytes` with that in
+mind (design.md §8).
 
 ## Running
 
@@ -203,7 +213,57 @@ What a client must handle:
   has passed its size limit.
 - **History is paged**, newest first: follow `next` with `?before=<next>`.
 - **Who wrote a version**: `writer` is the writing token's label, chosen by whoever minted it and not verified;
-  `writer_id` is the token's id (`null` for a version no token wrote, such as one a restore loads).
+  `writer_id` is the token's id (`null` for a version no token wrote). A restore is a write by the restoring token,
+  and its versions record that token, whatever the file says.
+
+## Using it: backup and restore
+
+A backup is one JSON file of the collections at or below each path you name; a restore loads such a file back
+(design.md §6). A backup needs `read` on every path it names; with `history=1` it carries every version and needs an
+admin token.
+
+```sh
+# Back up two collections (or a subtree such as games); add &history=1 for every version (admin only).
+curl -H "Authorization: Bearer $TOKEN" 'http://localhost:8080/v1/backup?path=games/sheets&path=games/notes' > backup.json
+# See what a restore would do, then do it.
+curl -X POST -H "Authorization: Bearer $TOKEN" --data-binary @backup.json 'http://localhost:8080/v1/restore?dry_run=1'
+curl -X POST -H "Authorization: Bearer $TOKEN" --data-binary @backup.json http://localhost:8080/v1/restore
+```
+
+What a client must handle:
+
+- **The file a restore takes** (design.md §6 gives it in full): `{"format": "coffer-backup/1", "collections": [{"path":
+  "games/sheets", "documents": [{"path": "games/sheets/alice", "etag": "7-3fa9c2e1", "body": {...}}]}]}`. A document
+  needs `path` and `body`; `etag` says which version its content came from, and a new document may leave it out. A
+  backup's own output is such a file. Send each body compact: a document must fit 256 KiB both as its bytes in the file
+  and as stored. A file with history cannot be loaded yet (400).
+- **Each document by the table of design.md §6**: a new one is created; the same content (compared as a value) is
+  unchanged; a file nobody edited, where the store has moved on, is left alone (`newer`); a file edited from the newest
+  version adds a version on top (`updated`); anything else is a conflict.
+- **All or nothing.** One conflict, a dropped collection, a missing collection (with `no_create`, or for a token
+  without admin, which cannot create one) or a collection whose path would clash stops the whole restore: 409
+  `restore_stopped` with the report under `report`, and nothing is written. A restore never deletes and leaves alone
+  every document the file does not name.
+- **The report** lists paths under `collections` (`created`, `missing`, `dropped`, `clash`) and `documents`
+  (`created`, `updated`, `unchanged`, `skipped`, `newer`, `conflicts`, each conflict with `current`, what is there now).
+  It never holds a body. `dry_run=1` gives the same report and status and writes nothing.
+- **Options.** `skip_existing=1` leaves every existing document alone, a deleted one too; `force=1` writes over
+  conflicts; `no_create=1` stops instead of creating a collection. `skip_existing` and `force` together are 400.
+- **`force` does not roll back to an older snapshot.** Where the store is newer than an unedited file, the document is
+  left alone even with `force`. To go back to an older backup, take the `etag` out of each of its documents and restore
+  it with `force=1` (a document with no etag is a conflict, which `force` writes over), or put back single documents
+  with `coffer restore-version`. The old versions stay in history either way.
+- **Who may restore**: `write` on every document the file names (and on a collection the file lists with no
+  documents); creating a collection needs admin. Otherwise 403, the same whatever is stored.
+- **Limits.** A restore file is at most 16 MiB and 10,000 collection entries and documents together (413); a key or
+  field outside the bodies is at most 4,096 bytes (400). At most two backups and restores run at once in an instance,
+  and one per token: one more gets 503 `busy` with `Retry-After` once its body has arrived, so run them one after
+  another and retry a `busy` after a short wait. Each document a restore writes counts toward the token's 30 writes a
+  minute: the request takes one slot, and a restore writing n documents takes n − 1 more before it writes, or is
+  refused whole with 429. **A dry run can answer 200 where the real restore then gets 429**, because a dry run takes
+  only its one slot and checks no further. A backup over 16 MiB or 10,000 collections and documents is 413: back up
+  fewer paths at a time. Admin tokens are exempt from the write limit; a restore gets 507 when the database is full, a
+  dry run does not.
 
 ## Using it: tokens
 

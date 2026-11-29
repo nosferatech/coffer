@@ -20,7 +20,7 @@ import json
 import secrets
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import psycopg
 
@@ -305,6 +305,240 @@ def create(conn: Any, path: str) -> Dict[str, Any]:
     except psycopg.errors.UniqueViolation:
         raise clash(path, path) from None
     return _collection(row)
+
+
+# -- backup (design.md §6) -----------------------------------------------------------------------------------------
+
+def begin_snapshot(conn: Any) -> datetime:
+    """Make the transaction just begun a read-only snapshot (repeatable read): every later read in it sees the store
+    as it was at its first read, so a backup taken during writes is a state that existed. Returns that moment."""
+    conn.execute("set transaction isolation level repeatable read, read only")
+    return conn.execute("select now()").fetchone()[0]
+
+
+def backup_collections(conn: Any, paths: List[str], history: bool) -> List[Tuple[str, Optional[datetime]]]:
+    """The collections a backup of `paths` holds, each once, in path order, with its dropped mark: every collection
+    at or below each path, dropped ones only with history (§6). Judged a path at a time, in the order given: 400 for
+    a document's path (a backup names collections and subtrees); 404 `not_found` when no collection, dropped ones
+    included, is at or below the path; 404 `collection_dropped` for a dropped collection's own path without history.
+    The error names the path in `path`."""
+    found: Dict[str, Optional[datetime]] = {}
+    for p in paths:
+        rows = conn.execute("select path, dropped_at from collections where path = %(p)s "
+                            "or starts_with(path, %(p)s || '/') order by path", {"p": p}).fetchall()
+        if not rows:
+            up = parent(p)
+            if up is not None and conn.execute("select 1 from collections where path = %s", (up,)).fetchone():
+                raise ApiError(400, "bad_request", "a backup names collections or subtrees, not a document: read a "
+                               "document with GET /v1/docs", extra={"path": p})
+            raise ApiError(404, "not_found", "there is no collection at or below this path", extra={"path": p})
+        if not history and rows[0][0] == p and rows[0][1] is not None:
+            raise ApiError(404, "collection_dropped", "the collection is dropped", extra={"path": p})
+        for path, dropped_at in rows:
+            if history or dropped_at is None:
+                found[path] = dropped_at
+    return sorted(found.items())
+
+
+def backup_documents(conn: Any, collection: str, history: bool) -> Iterator[Version]:
+    """The collection's documents with their bodies, in path order: without history, the newest version of each
+    document that is not deleted; with history, every version of every document, oldest first. Streamed."""
+    if not history:
+        yield from listing(conn, collection, include_deleted=False, with_bodies=True)
+        return
+    sql = (f"select {_COLUMNS}, body::text from versions "
+           "where path > %(c)s || '/' and path < %(c)s || '0' and strpos(substr(path, length(%(c)s) + 2), '/') = 0 "
+           "order by path, version")
+    with conn.cursor() as cur:
+        for row in cur.stream(sql, {"c": collection}):
+            yield _version(row)
+
+
+# -- restore (design.md §6) ----------------------------------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RestoreOptions:
+    dry_run: bool = False
+    skip_existing: bool = False
+    no_create: bool = False
+    force: bool = False
+
+
+# Bodies sent to the database in one statement, at most: the file's documents are compared and written in batches,
+# so that no statement carries the whole file.
+BATCH_BYTES = 1024 * 1024
+BATCH_DOCUMENTS = 1000
+
+# One row per document of the batch: its newest version, whether that version holds the file's content (as a value:
+# jsonb equality, so key order, number spelling and -0 do not count), whether the file's etag names a version of
+# this store (its number and its random part), and whether that version holds the file's content.
+_EVALUATE = (
+    f"select f.i, n.path, n.version, n.write_id, n.kind, n.written_at, n.writer, n.token_id, "
+    "       coalesce(n.kind = 'put' and n.body = f.b, false), e.version is not null, "
+    "       coalesce(e.kind = 'put' and e.body = f.b, false) "
+    "  from (select i, path, body::jsonb as b, ev, ew "
+    "          from unnest(%s::int[], %s::text[], %s::text[], %s::int[], %s::text[]) as u(i, path, body, ev, ew) "
+    "        offset 0) f "
+    "  left join lateral (select v.path, v.version, v.write_id, v.kind, v.written_at, v.writer, v.token_id, v.body "
+    "                       from versions v where v.path = f.path order by v.version desc limit 1) n on true "
+    "  left join versions e on e.path = f.path and e.version = f.ev and e.write_id = f.ew")
+
+
+def _batches(docs: List[Any]) -> Iterator[List[Any]]:
+    """`docs` (each a file Document, or a tuple with one first) in runs of at most BATCH_DOCUMENTS documents and
+    about BATCH_BYTES of bodies."""
+    batch: List[Any] = []
+    size = 0
+    for item in docs:
+        d = item if hasattr(item, "start") else item[0]
+        batch.append(item)
+        size += d.end - d.start
+        if len(batch) >= BATCH_DOCUMENTS or size >= BATCH_BYTES:
+            yield batch
+            batch, size = [], 0
+    if batch:
+        yield batch
+
+
+def _report(dry_run: bool) -> Dict[str, Any]:
+    return {"dry_run": dry_run, "stopped": False,
+            "collections": {"created": [], "missing": [], "dropped": [], "clash": []},
+            "documents": {"created": [], "updated": [], "unchanged": [], "skipped": [], "newer": [],
+                          "conflicts": []}}
+
+
+def _etag_parts(etag: Optional[str]) -> Tuple[Optional[int], Optional[str]]:
+    """The version number and random part an etag names; (None, None) for no etag or a number past the column's
+    range, which names no version of this store."""
+    if etag is None:
+        return None, None
+    number, _, write_id = etag.partition("-")
+    return (int(number), write_id) if int(number) <= 2 ** 31 - 1 else (None, None)
+
+
+class _Raced(Exception):
+    """An insert of the restore met a row another transaction committed first (the primary key of `versions`, or of
+    `collections` for a row an admin inserted in SQL): the restore is undone whole."""
+
+
+def restore(conn: Any, f: Any, token_id: str, writer: str, admin: bool, options: RestoreOptions,
+            take_slots: Callable[[int], None]) -> Tuple[bool, Dict[str, Any]]:
+    """Load the restore file `f` (a backupfile.RestoreFile) by the table of §6, all or nothing, in one transaction.
+    Returns (stopped, report). The report says what happened to each collection and document the file names, or,
+    when the restore stopped or is a dry run, what would have happened; then nothing is written.
+
+    The transaction (§4, §6): `synchronous_commit` on; the advisory lock of collection creation, only when a
+    collection would be created, before anything else is locked, and the collections read again under it; then the
+    rows of the collections the file names that exist, FOR SHARE, in path order (as a document write takes one, and
+    as a drop's FOR UPDATE waits for), judged on the rows that read returned; then every document is read and judged;
+    then, unless the restore stops or is a dry run, `take_slots(n)` for the n documents it writes (it raises to refuse)
+    and the inserts, collections first, then versions in path order, so two restores never wait on each other's rows
+    in opposite orders. Each new version is numbered from the newest read, so a write committed meanwhile by anyone
+    makes the insert fail on the primary key: the whole restore is then undone and answers as stopped, with that
+    document in conflict. Nothing is updated or deleted."""
+    report = _report(options.dry_run)
+    cols, docs = report["collections"], report["documents"]
+    named = sorted(c.path for c in f.collections)
+    creatable = admin and not options.no_create
+    to_create: List[str] = []
+    writes: List[Tuple[Any, int, str, str]] = []            # (file document, version, write_id, report list)
+    try:
+        with conn.transaction():
+            _begin_write(conn)
+            seen = dict(conn.execute("select path, dropped_at from collections where path = any(%s)",
+                                     (named,)).fetchall())
+            if creatable and any(p not in seen for p in named):
+                conn.execute("select pg_advisory_xact_lock(%s)", (CREATE_LOCK,))
+            state = dict(conn.execute("select path, dropped_at from collections where path = any(%s) "
+                                      "order by path for share", (named,)).fetchall())
+            usable = set()
+            for p in named:
+                if p in state:
+                    if state[p] is not None:
+                        cols["dropped"].append(p)
+                    else:
+                        usable.add(p)
+                elif not creatable:
+                    cols["missing"].append(p)
+                else:
+                    row = conn.execute(
+                        "select path from collections where starts_with(%(p)s, path || '/') "
+                        "or starts_with(path, %(p)s || '/') order by path limit 1", {"p": p}).fetchone()
+                    if row is not None:
+                        cols["clash"].append({"path": p, "collection": row[0]})
+                    else:
+                        to_create.append(p)
+                        usable.add(p)
+            cols["created"] = list(to_create)
+            files = sorted((d for c in f.collections if c.path in usable for d in c.documents),
+                           key=lambda d: d.path)
+            for batch in _batches(files):
+                numbers, ids = zip(*(_etag_parts(d.etag) for d in batch))
+                rows = conn.execute(_EVALUATE, (list(range(len(batch))), [d.path for d in batch],
+                                                [f.body(d) for d in batch], list(numbers), list(ids))).fetchall()
+                for row in sorted(rows):
+                    d = batch[row[0]]
+                    newest = _version(row[1:8]) if row[2] is not None else None
+                    same_as_newest, names_a_version, same_as_named = row[8], row[9], row[10]
+                    if newest is None:
+                        writes.append((d, 1, secrets.token_hex(4), "created"))
+                    elif same_as_newest:
+                        docs["unchanged"].append(d.path)
+                    elif options.skip_existing:
+                        docs["skipped"].append(d.path)
+                    elif names_a_version and same_as_named:
+                        docs["newer"].append(d.path)
+                    elif (not newest.deleted and d.etag == newest.etag) or options.force:
+                        writes.append((d, newest.version + 1, secrets.token_hex(4), "updated"))
+                    else:
+                        docs["conflicts"].append({"path": d.path, "current": newest.envelope()})
+            for d, _, _, kind in writes:
+                docs[kind].append(d.path)
+            report["stopped"] = bool(cols["missing"] or cols["dropped"] or cols["clash"] or docs["conflicts"])
+            if report["stopped"] or options.dry_run:
+                raise psycopg.Rollback()
+            take_slots(len(writes))
+            try:
+                for p in to_create:
+                    conn.execute("insert into collections (path) values (%s)", (p,))
+                with conn.cursor() as cur:
+                    for batch in _batches(writes):
+                        cur.executemany(
+                            "insert into versions (path, version, write_id, body, kind, token_id, writer) "
+                            "values (%s, %s, %s, %s::jsonb, 'put', %s, %s)",
+                            [(d.path, number, write_id, f.body(d), token_id, writer)
+                             for d, number, write_id, _ in batch])
+            except psycopg.errors.UniqueViolation:
+                raise _Raced() from None
+    except _Raced:
+        return True, _raced(conn, report, to_create, writes)
+    except psycopg.errors.DataError:
+        # A backstop behind backupfile.parse: Postgres refused a value. Its message quotes the body (§8).
+        raise ApiError(400, "bad_request", "a document in the file holds a value that cannot be stored") from None
+    return report["stopped"], report
+
+
+def _raced(conn: Any, report: Dict[str, Any], to_create: List[str], writes: List[Tuple[Any, int, str, str]]
+           ) -> Dict[str, Any]:
+    """The report of a restore undone because another transaction committed first: each document whose newest
+    version is no longer the one it was judged on moves to `conflicts`, with what is there now; each collection to
+    create that now exists moves to `clash`."""
+    report["stopped"] = True
+    cols, docs = report["collections"], report["documents"]
+    for p in to_create:
+        row = conn.execute("select path from collections where path = %(p)s or starts_with(%(p)s, path || '/') "
+                           "or starts_with(path, %(p)s || '/') order by path limit 1", {"p": p}).fetchone()
+        if row is not None:
+            cols["created"].remove(p)
+            cols["clash"].append({"path": p, "collection": row[0]})
+    for d, number, _, kind in writes:
+        current = newest(conn, d.path)
+        if current is not None and current.version >= number:
+            docs[kind].remove(d.path)
+            docs["conflicts"].append({"path": d.path, "current": current.envelope()})
+    docs["conflicts"].sort(key=lambda c: c["path"])
+    cols["clash"].sort(key=lambda c: c["path"])
+    return report
 
 
 def set_dropped(conn: Any, path: str, drop: bool) -> Dict[str, Any]:

@@ -4,11 +4,13 @@ The checks run in the order of design.md §5, so an answer never tells a caller 
 1. the route and method (404, 405);
 2. the path's syntax and the query's (400);
 3. the token (401), and whether this instance serves it (403 `admin_not_served`, §8);
-4. the scope, from the address (403 `forbidden`); for the token calls, `admin` or any `mint:` scope;
+4. the scope, from the address (403 `forbidden`); for the token calls, `admin` or any `mint:` scope; for a backup,
+   `read` on every path of its query (and `admin` for history); for a restore, `admin` or any `write:` scope;
 5. the limits (411, 413, 429, 507);
 6. the body's syntax and the conditional headers (400; 413 for a document whose numbers, written out in full, pass
    the limit);
-7. the scope from the body: for a mint, every scope asked for (403 `forbidden`; restore comes in step 4 of §12);
+7. the scope from the body: for a mint, every scope asked for; for a restore, `write` on every document of the file
+   (403 `forbidden`);
 8. whether the collection exists and is not dropped, and for a read or a delete whether the document does (404);
 9. the version check (428, then 412).
 Steps 8 and 9 are in `store`; the rest is here.
@@ -17,6 +19,7 @@ from __future__ import annotations
 
 import logging
 import re
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -25,7 +28,7 @@ from urllib.parse import parse_qsl
 import psycopg
 import psycopg_pool
 
-from . import scopes, store, tokens, values
+from . import backupfile, scopes, store, tokens, values
 from .errors import ApiError
 from .limits import RateLimiter, SizeGuard
 from .settings import Settings
@@ -34,6 +37,8 @@ log = logging.getLogger("coffer")
 
 ADMIN = "admin"                   # a route's scope: the token must hold `admin`
 MINTER = "minter"                 # a route's scope: the token must hold `admin` or a `mint:` scope (the token calls)
+BACKUP = "backup"                 # a route's scope: `read` on every `path` of the query, and `admin` for history
+WRITER = "writer"                 # a route's scope: the token must hold `admin` or a `write:` scope (a restore)
 MAX_HISTORY_PAGE, HISTORY_PAGE = 1000, 100
 MAX_VERSION = 2 ** 31 - 1         # the versions.version column is an integer
 FORBIDDEN = "this token's scopes do not allow this call on this path"
@@ -79,7 +84,9 @@ class Route:
     token_id: bool = False        # the `{path}` part is a token's id, not a path
     document: bool = False        # the path must be a document path (at least two segments)
     query: Tuple[str, ...] = ()   # the query parameters it takes; ("*",) ignores the query (step 1's calls)
+    repeated: Tuple[str, ...] = ()  # those it takes more than once (a backup's `path`), given as a list
     body: bool = False            # it reads a JSON body (and so needs Content-Length, §5)
+    restore_file: bool = False    # its body is a restore file, capped at max_restore_bytes instead of a document's
     adds_row: bool = False        # it adds a row: 507 when the database is too large (§5)
     counts: bool = False          # a write the rate limit counts (§5)
 
@@ -93,6 +100,8 @@ class Route:
         return None
 
 
+RESTORE_OPTIONS = ("dry_run", "skip_existing", "no_create", "force")
+
 ROUTES: List[Route] = [
     Route("GET", "/v1/health", "health", needs_token=False, query=("*",)),
     Route("GET", "/v1/whoami", "whoami", query=("*",)),
@@ -102,6 +111,9 @@ ROUTES: List[Route] = [
     Route("DELETE", "/v1/docs/{path}", "delete_document", scope=scopes.WRITE, document=True, adds_row=True,
           counts=True),
     Route("GET", "/v1/history/{path}", "history", scope=scopes.READ, document=True, query=("limit", "before")),
+    Route("GET", "/v1/backup", "backup", scope=BACKUP, query=("path", "history"), repeated=("path",)),
+    Route("POST", "/v1/restore", "restore", scope=WRITER, body=True, restore_file=True, adds_row=True, counts=True,
+          query=RESTORE_OPTIONS),
     Route("GET", "/v1/collections", "list_collections", scope=ADMIN),
     Route("POST", "/v1/collections", "create_collection", scope=ADMIN, body=True, adds_row=True),
     Route("POST", "/v1/collections/{path}/undrop", "undrop_collection", scope=ADMIN),
@@ -130,14 +142,40 @@ def bad_request(message: str) -> ApiError:
     return ApiError(400, "bad_request", message)
 
 
+class Capped:
+    """An answer built part by part from encoded bytes and joined once (a listing, a backup): 413 `too_large` with
+    `message` as soon as its length would pass `cap`, or the documents counted with `document` would pass
+    `max_documents`, so an answer that is too large is refused before it is all in memory (§5, §6)."""
+
+    def __init__(self, cap: int, message: str, max_documents: Optional[int] = None):
+        self.cap, self.message, self.max_documents = cap, message, max_documents
+        self.parts: List[bytes] = []
+        self.total = 0
+        self.documents = 0
+
+    def document(self) -> None:
+        self.documents += 1
+        if self.max_documents is not None and self.documents > self.max_documents:
+            raise ApiError(413, "too_large", self.message)
+
+    def add(self, part: bytes) -> None:
+        self.total += len(part)
+        if self.total > self.cap:
+            raise ApiError(413, "too_large", self.message)
+        self.parts.append(part)
+
+    def join(self) -> bytes:
+        return b"".join(self.parts)
+
+
 @dataclass(frozen=True)
 class Call:
     """A request that passed the checks of steps 1 to 6: what its handler needs."""
     req: Request
     path: str
-    query: Dict[str, str]
+    query: Dict[str, Any]         # each parameter's value; a list for a repeated one (a backup's `path`)
     token: Optional[tokens.Token]
-    body: Any = None              # a document's text, a parsed JSON object, or a MintRequest
+    body: Any = None              # a document's text, a parsed JSON object, a MintRequest or a RestoreFile
     condition: Optional[store.Condition] = None
     trace: Optional[Trace] = None
 
@@ -196,8 +234,8 @@ class App:
             trace.route = route.pattern
             query = self.check_address(route, path, req.query)                     # 2
             token = self.authenticate(req, trace) if route.needs_token else None   # 3
-            self.authorize(route, token, path)                                     # 4
-            length = self.check_limits(route, req, token, trace)                   # 5
+            self.authorize(route, token, path, query)                              # 4
+            length = self.check_limits(route, req, token, trace, query)            # 5
             call = self.parse(route, req, path, query, token, length, trace)       # 6
             self.authorize_body(route, call)                                       # 7
             handler: Callable[[Call], Response] = getattr(self, route.handler)
@@ -236,9 +274,10 @@ class App:
     # -- 2: the address's syntax -------------------------------------------------------------------------------
 
     @staticmethod
-    def check_address(route: Route, path: str, query: str) -> Dict[str, str]:
+    def check_address(route: Route, path: str, query: str) -> Dict[str, Any]:
         """400 for a path that breaks §2's rules (a percent sign included), a document address whose path has one
-        segment, or a query the route does not take: an unknown or repeated parameter, or a bad value."""
+        segment, or a query the route does not take: an unknown or repeated parameter, or a bad value. A backup
+        takes `path` once or more (each a valid path); a restore's `skip_existing` and `force` contradict."""
         if route.token_id:
             if not tokens.ID_FORM.fullmatch(path):
                 raise bad_request("a token's id is 16 lowercase hexadecimal digits")
@@ -250,10 +289,15 @@ class App:
                 raise bad_request("a document's path has at least two segments: its collection's and its own")
         if route.query == ("*",):
             return {}                 # health and whoami ignore their query, as in step 1
-        out: Dict[str, str] = {}
+        out: Dict[str, Any] = {}
         for name, value in parse_qsl(query, keep_blank_values=True):
             if name not in route.query:
                 raise bad_request("this call does not take that query parameter")
+            if name in route.repeated:
+                if not scopes.valid_path(value):
+                    raise bad_request("a path breaks the rules of a path")
+                out.setdefault(name, []).append(value)
+                continue
             if name in out:
                 raise bad_request("a query parameter is given twice")
             if name == "before" and route.handler == "list_tokens":
@@ -267,6 +311,10 @@ class App:
             elif value not in ("0", "1"):
                 raise bad_request(f"{name} must be 1 or 0")
             out[name] = value
+        if route.handler == "backup" and "path" not in out:
+            raise bad_request("a backup names at least one path: ?path=<collection or subtree>")
+        if out.get("skip_existing") == "1" and out.get("force") == "1":
+            raise bad_request("skip_existing and force contradict each other: give one of them")
         return out
 
     # -- 3: the token ------------------------------------------------------------------------------------------
@@ -312,9 +360,11 @@ class App:
     # -- 4: the scope from the address -------------------------------------------------------------------------
 
     @staticmethod
-    def authorize(route: Route, token: Optional[tokens.Token], path: str) -> None:
+    def authorize(route: Route, token: Optional[tokens.Token], path: str, query: Dict[str, Any]) -> None:
         """403 `forbidden` when the token's scopes do not cover the call. It looks at nothing stored, so the answer
-        is the same, byte for byte, whether or not anything is at the path (§5)."""
+        is the same, byte for byte, whether or not anything is at the path (§5). A backup needs `read` on every path
+        it names, and `admin` for history (§6); a restore needs `admin` or some `write:` scope here, and the rest at
+        step 7."""
         if route.scope is None:
             return
         assert token is not None
@@ -322,6 +372,11 @@ class App:
             allowed = scopes.is_admin(token.scopes)
         elif route.scope == MINTER:
             allowed = scopes.may_mint_at_all(token.scopes)
+        elif route.scope == BACKUP:
+            allowed = (all(scopes.covers(token.scopes, scopes.READ, p) for p in query["path"])
+                       and (query.get("history") != "1" or scopes.is_admin(token.scopes)))
+        elif route.scope == WRITER:
+            allowed = scopes.may_write_at_all(token.scopes)
         else:
             allowed = scopes.covers(token.scopes, route.scope, path)
         if not allowed:
@@ -329,11 +384,14 @@ class App:
 
     # -- 5: the limits -----------------------------------------------------------------------------------------
 
-    def check_limits(self, route: Route, req: Request, token: Optional[tokens.Token], trace: Trace) -> int:
+    def check_limits(self, route: Route, req: Request, token: Optional[tokens.Token], trace: Trace,
+                     query: Dict[str, Any]) -> int:
         """§5's limits, in their order: 411 for a body without Content-Length (or sent with Transfer-Encoding), 413
-        for one larger than the document limit (judged from Content-Length, before anything is read), 429 for a
-        token past its writes a minute, 507 when the database is larger than its limit. Returns the body's length
-        (0 for a route without a body)."""
+        for one larger than the document limit, or for a restore the restore file limit (judged from
+        Content-Length, before anything is read), 429 for a token past its writes a minute, 507 when the database
+        is larger than its limit. A restore takes one slot here, a dry run included; the documents it would write
+        take theirs once it knows them (`restore`). A dry run adds no row, so it is not refused with 507. Returns
+        the body's length (0 for a route without a body)."""
         length = 0
         if route.body:
             if req.headers.get_all("Transfer-Encoding"):
@@ -344,11 +402,14 @@ class App:
             if len(given) > 1 or not _LENGTH.fullmatch(given[0].strip()):
                 raise bad_request("Content-Length must be given once, as a whole number")
             length = int(given[0].strip())
-            if length > self.settings.max_document_bytes:
+            if route.restore_file and length > self.settings.max_restore_bytes:
+                raise ApiError(413, "too_large", f"a restore file is at most {self.settings.max_restore_bytes} bytes")
+            if not route.restore_file and length > self.settings.max_document_bytes:
                 raise ApiError(413, "too_large", f"a document is at most {self.settings.max_document_bytes} bytes")
         if route.adds_row:
             assert token is not None
-            full = self.size.over()
+            dry_run = route.handler == "restore" and query.get("dry_run") == "1"
+            full = not dry_run and self.size.over()
             exempt = not route.counts or scopes.is_admin(token.scopes)
             wait = None if exempt else self.limiter.take(token.id, record=not full)
             if wait is not None:
@@ -369,6 +430,8 @@ class App:
         body: Any = None
         if route.body:
             raw = req.read_body(length)
+            if route.restore_file:
+                return Call(req, path, query, token, self.restore_file(raw), None, trace)
             try:
                 if route.handler == "put_document":
                     body = values.document(raw, self.settings.max_document_bytes)
@@ -384,6 +447,20 @@ class App:
         if route.handler in ("put_document", "delete_document"):
             condition = self.condition(req, delete=route.handler == "delete_document")
         return Call(req, path, query, token, body, condition, trace)
+
+    def restore_file(self, raw: bytes) -> backupfile.RestoreFile:
+        """The restore file (§6): 400 when it is not one a restore takes; when documents in it break the rules of
+        §2, 413 if every problem is a size and 400 otherwise, listing each document and the rule it broke."""
+        try:
+            return backupfile.parse(raw, self.settings.max_document_bytes, self.settings.max_restore_documents)
+        except backupfile.FileError as e:
+            raise bad_request(str(e)) from None
+        except backupfile.TooManyDocuments as e:
+            raise ApiError(413, "too_large", str(e)) from None
+        except backupfile.Problems as e:
+            status, code = (413, "too_large") if e.too_large else (400, "bad_request")
+            raise ApiError(status, code, "documents in the file break the rules of a document (design.md section 2)",
+                           extra={"problems": e.problems, "problems_total": e.total}) from None
 
     @staticmethod
     def mint_request(body: Dict[str, Any]) -> "MintRequest":
@@ -410,14 +487,23 @@ class App:
 
     @staticmethod
     def authorize_body(route: Route, call: Call) -> None:
-        """403 `forbidden` when a mint asks for a scope its token may not mint (§3): judged from the token's scopes
-        and the body alone, never from anything stored, so the answer is the same, byte for byte, as step 4's and
-        whatever is or is not at the paths."""
-        if route.handler != "mint_token":
-            return
-        assert call.token is not None
-        if not all(scopes.may_mint(call.token.scopes, s) for s in call.body.scopes):
-            raise ApiError(403, "forbidden", FORBIDDEN)
+        """403 `forbidden` when a mint asks for a scope its token may not mint (§3), or when a restore names a
+        document its token may not write (§6): every document of the file, whether or not the restore would write
+        it, and the path of a collection that lists no documents. Judged from the token's scopes and the body
+        alone, never from anything stored, so the answer is the same, byte for byte, as step 4's and whatever is or
+        is not at the paths. Creating a collection needs `admin`, which step 8 judges: a missing collection stops
+        the restore (§6)."""
+        if route.handler == "mint_token":
+            assert call.token is not None
+            if not all(scopes.may_mint(call.token.scopes, s) for s in call.body.scopes):
+                raise ApiError(403, "forbidden", FORBIDDEN)
+        elif route.handler == "restore":
+            assert call.token is not None
+            held = call.token.scopes
+            for c in call.body.collections:
+                paths = [d.path for d in c.documents] or [c.path]
+                if not all(scopes.covers(held, scopes.WRITE, p) for p in paths):
+                    raise ApiError(403, "forbidden", FORBIDDEN)
 
     @staticmethod
     def condition(req: Request, delete: bool) -> Optional[store.Condition]:
@@ -486,19 +572,17 @@ class App:
         memory, and the answer is joined once."""
         expand = call.query.get("expand") == "1"
         cap = self.settings.max_restore_bytes
-        head = store.dumps({"collection": call.path, "documents": []}).encode("utf-8")[:-2]     # without "]}"
-        total = len(head) + 2
-        parts: List[bytes] = []
-        for v in store.listing(conn, call.path, include_deleted=call.query.get("deleted") == "1",
-                               with_bodies=expand):
-            part = store.dumps(v.envelope(with_body=expand)).encode("utf-8")
-            total += len(part) + (1 if parts else 0)
-            if total > cap:
-                raise ApiError(413, "too_large", f"the listing is larger than {cap} bytes: "
-                               + ("list without expand and read the documents one at a time" if expand
-                                  else "the collection holds more than one answer may carry"))
-            parts.append(part)
-        return Response(200, {}, raw=b"".join([head, b",".join(parts), b"]}"]))
+        out = Capped(cap, f"the listing is larger than {cap} bytes: "
+                     + ("list without expand and read the documents one at a time" if expand
+                        else "the collection holds more than one answer may carry"))
+        out.add(store.dumps({"collection": call.path, "documents": []}).encode("utf-8")[:-2])   # without "]}"
+        # Closed before the 413 leaves, so that the connection's stream is ended before it goes back to the pool.
+        with closing(store.listing(conn, call.path, include_deleted=call.query.get("deleted") == "1",
+                                   with_bodies=expand)) as rows:
+            for i, v in enumerate(rows):
+                out.add((b"," if i else b"") + store.dumps(v.envelope(with_body=expand)).encode("utf-8"))
+        out.add(b"]}")
+        return Response(200, {}, raw=out.join())
 
     def put_document(self, call: Call) -> Response:
         return self._write(call, call.body)
@@ -522,6 +606,91 @@ class App:
                 raise store.not_found("there is no such document")
             versions, following = store.history(conn, call.path, limit, before)
         return Response(200, {"path": call.path, "versions": [v.envelope() for v in versions], "next": following})
+
+    def backup(self, call: Call) -> Response:
+        """A backup file of the collections at or below each path (§6), from one read-only snapshot, so that it is a
+        state the store was in. Counted as it is encoded: a backup larger than `max_restore_bytes` is refused with
+        413 `too_large`, as a listing is, before it is all in memory."""
+        history = call.query.get("history") == "1"
+        cap = self.settings.max_restore_bytes
+        most = self.settings.max_restore_documents
+        out = Capped(cap, f"the backup is larger than {cap} bytes or holds more than {most} documents, the most "
+                     "one restore takes: back up fewer paths at a time", most)
+        with self.pool.connection() as conn:
+            with conn.transaction():
+                made_at = store.begin_snapshot(conn)
+                chosen = store.backup_collections(conn, call.query["path"], history)
+                out.add(store.dumps({"format": backupfile.FORMAT, "made_at": iso(made_at),
+                                     "collections": []}).encode("utf-8")[:-2])                # without "]}"
+                for i, (path, dropped_at) in enumerate(chosen):
+                    head: Dict[str, Any] = {"path": path}
+                    if dropped_at is not None:
+                        head["dropped_at"] = iso(dropped_at)
+                    head["documents"] = []
+                    out.add((b"," if i else b"") + store.dumps(head).encode("utf-8")[:-2])   # without "]}"
+                    with closing(store.backup_documents(conn, path, history)) as rows:
+                        if history:
+                            self._history_documents(out, rows)
+                        else:
+                            for j, v in enumerate(rows):
+                                out.document()
+                                out.add((b"," if j else b"") + store.dumps(v.envelope(with_body=True)).encode("utf-8"))
+                    out.add(b"]}")
+                out.add(b"]}")
+        return Response(200, {}, raw=out.join())
+
+    @staticmethod
+    def _history_documents(out: Capped, rows: Any) -> None:
+        """Every version of each document, grouped: `{"path": ..., "versions": [...]}`, oldest first (§6)."""
+        current = None
+        for v in rows:
+            if v.path != current:
+                out.document()                       # a document, not a version, counts
+                if current is not None:
+                    out.add(b"]},")
+                out.add(b'{"path":' + store.dumps(v.path).encode("utf-8") + b',"versions":[')
+                current = v.path
+            else:
+                out.add(b",")
+            out.add(store.dumps(v.envelope(with_body=True)).encode("utf-8"))
+        if current is not None:
+            out.add(b"]}")
+
+    def restore(self, call: Call) -> Response:
+        """Load a restore file by the table of §6, all or nothing. 200 with the report; 409 `restore_stopped` with
+        the report when it stopped (a conflict, a dropped, missing or clashing collection), nothing written; a dry
+        run answers what the real restore would, and writes nothing.
+
+        The documents a restore writes count toward the token's writes a minute (§5): it took one slot at step 5,
+        and a real restore that would write n documents takes n - 1 more before it writes, all or nothing, or is
+        refused whole with 429 (the slot of step 5 stays taken). Admin tokens are exempt."""
+        token = call.token
+        assert token is not None
+        admin = scopes.is_admin(token.scopes)
+        options = store.RestoreOptions(**{name: call.query.get(name) == "1" for name in RESTORE_OPTIONS})
+        per_minute = self.settings.writes_per_minute
+
+        def take_slots(n: int) -> None:
+            if admin or n <= 1:
+                return
+            wait = self.limiter.take(token.id, n - 1)
+            if wait is not None:
+                if call.trace is not None:
+                    call.trace.refused = "write limit"
+                if n > per_minute:
+                    message = (f"this restore would write {n} documents, and this token may write at most "
+                               f"{per_minute} a minute: restore fewer documents at a time, or ask an admin")
+                else:
+                    message = (f"this restore would write {n} documents, more than this token may write now "
+                               f"({per_minute} a minute); try again in {wait} s")
+                raise ApiError(429, "too_many_writes", message, headers={"Retry-After": str(wait)})
+
+        with self.pool.connection() as conn:
+            stopped, report = store.restore(conn, call.body, token.id, token.label, admin, options, take_slots)
+        if stopped:
+            return Response(409, {"error": "restore_stopped",
+                                  "message": "the restore stopped and wrote nothing: see the report", "report": report})
+        return Response(200, report)
 
     def list_collections(self, call: Call) -> Response:
         with self.pool.connection() as conn:

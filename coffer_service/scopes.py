@@ -70,11 +70,22 @@ def is_admin(scopes: Iterable[str]) -> bool:
     return ADMIN in scopes
 
 
+def _holds_action(scopes: Iterable[str], action: str) -> bool:
+    """True when the scopes include `admin` or at least one scope of `action` on some path."""
+    held = list(scopes)
+    return is_admin(held) or any((parse_scope(s) or ("", None))[0] == action for s in held)
+
+
 def may_mint_at_all(scopes: Iterable[str]) -> bool:
     """True when the scopes include `admin` or at least one `mint:` scope: what the three token calls need from the
     address alone (§5, step 4). Which scopes such a token may mint is `may_mint`'s question (step 7)."""
-    held = list(scopes)
-    return is_admin(held) or any((parse_scope(s) or ("", None))[0] == MINT for s in held)
+    return _holds_action(scopes, MINT)
+
+
+def may_write_at_all(scopes: Iterable[str]) -> bool:
+    """True when the scopes include `admin` or at least one `write:` scope: what a restore needs from the address
+    alone (§5, step 4). Whether it may write every document of the file is step 7's question."""
+    return _holds_action(scopes, WRITE)
 
 
 def may_mint(held: Iterable[str], scope: str) -> bool:

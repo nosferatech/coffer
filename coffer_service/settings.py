@@ -28,6 +28,8 @@ OPTIONAL: Dict[str, Tuple[int, int, int]] = {
     # The limits of §5. Defined and checked here; the service enforces them from step 2 of §12.
     "max_document_bytes": (256 * KiB, 1 * KiB, 64 * MiB),
     "max_restore_bytes": (16 * MiB, 1 * KiB, 1 * GiB),
+    # Documents in one restore file, and in one backup (so that every backup can be restored).
+    "max_restore_documents": (10000, 1, 10000000),
     "writes_per_minute": (30, 1, 100000),
     "max_database_bytes": (1 * GiB, 1 * MiB, 1024 ** 5),
     # How much the process does at once: database connections, and client connections served at once (more get
@@ -50,6 +52,7 @@ class Settings:
     serves_admin: bool
     max_document_bytes: int = OPTIONAL["max_document_bytes"][0]
     max_restore_bytes: int = OPTIONAL["max_restore_bytes"][0]
+    max_restore_documents: int = OPTIONAL["max_restore_documents"][0]
     writes_per_minute: int = OPTIONAL["writes_per_minute"][0]
     max_database_bytes: int = OPTIONAL["max_database_bytes"][0]
     pool_size: int = OPTIONAL["pool_size"][0]

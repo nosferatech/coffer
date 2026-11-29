@@ -215,11 +215,11 @@ class BackupSizeTest(DocsTestCase):
 
 
 class BackupDocumentCountTest(DocsTestCase):
-    """The ruling on §6: a backup holding more documents than `max_restore_documents` (here 3) is refused with the
-    same 413 as one too large in bytes, so every backup the service makes can be restored by it. With history,
-    documents count, not versions."""
+    """The rulings on §6: a backup holding more collections and documents together than `max_restore_documents`
+    (here 5) is refused with the same 413 as one too large in bytes, so every backup the service makes can be
+    restored by it, since a restore counts both. With history, documents count, not versions."""
 
-    extra_settings = {"max_restore_documents": 3}
+    extra_settings = {"max_restore_documents": 5}
 
     def test_at_the_limit_a_backup_passes_and_one_more_document_is_413(self):
         self.create("games")
@@ -242,6 +242,14 @@ class BackupDocumentCountTest(DocsTestCase):
                 self.assertEqual((status, body["error"]), (413, "too_large"))
                 self.assertIn("fewer paths", body["message"])
         self.assertEqual(self.call("GET", "/v1/backup?path=games", token=self.admin)[0], 200)
+        # Five entries pass, and so does restoring them; a sixth collection, even empty, is one too many.
+        self.as_owner("delete from versions where path = 'notes/d'")
+        status, _, body = self.call("GET", "/v1/backup?path=games&path=notes", token=self.admin)
+        self.assertEqual(status, 200)
+        self.assertEqual(self.call("POST", "/v1/restore", token=self.admin, body=body)[0], 200)
+        self.create("other")
+        status, _, body = self.call("GET", "/v1/backup?path=games&path=notes&path=other", token=self.admin)
+        self.assertEqual((status, body["error"]), (413, "too_large"))
 
 
 class BackupSnapshotTest(DocsTestCase):

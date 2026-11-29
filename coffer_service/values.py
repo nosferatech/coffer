@@ -34,11 +34,28 @@ MAX_DEPTH = 100
 MAX_INTEGER_DIGITS = 131072      # Postgres numeric: digits before the decimal point
 MAX_FRACTION_DIGITS = 16383      # Postgres numeric: digits after the decimal point
 
-# A whole string (so that brackets inside one are skipped), a quote that starts a string which never ends, or a
-# bracket. Used to count depth before parsing, so that the parser never recurses deeper than MAX_DEPTH + 1. The scan
-# stops at a string that never ends: the body is not JSON. Scanning on past it would try the string pattern again at
-# every later quote, each time to the end of the body, which costs time quadratic in the body's length.
-_DEPTH_TOKENS = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"|"|[\[\]{}]', re.DOTALL)
+# A quote or a bracket: what the depth count looks for. A plain character class, so a search keeps no state.
+_STRUCTURE = re.compile(r'["\[\]{}]')
+
+
+def string_end(text: "str | bytes", start: int, end: int) -> int:
+    """Where the JSON string that opens with the quote at `text[start]` ends: the index just after its closing quote,
+    or -1 when none comes before `end`. It finds the next quote, then any backslash before it, and skips the escaped
+    character after each backslash; each part of the text is looked at a fixed number of times, and nothing is kept
+    per escape. (A regular expression with a repeated group, such as `"[^"\\]*(?:\\.[^"\\]*)*"`, keeps state for
+    every pass of the group in Python's engine: about 80 bytes per escape, so 16 MiB of escaped quotes cost more
+    than a GiB.) What is between the quotes is not checked here."""
+    quote, backslash = ('"', "\\") if isinstance(text, str) else (b'"', b"\\")
+    i, q = start + 1, -1
+    while True:
+        if q < i:
+            q = text.find(quote, i, end)
+            if q < 0:
+                return -1
+        b = text.find(backslash, i, q)
+        if b < 0:
+            return q + 1
+        i = b + 2
 
 
 class Refused(ValueError):
@@ -85,17 +102,27 @@ def written_length(literal: str) -> int:
 
 
 def _check_depth(text: str) -> None:
-    depth = 0
-    for m in _DEPTH_TOKENS.finditer(text):
-        token = m.group()
-        c = token[0]
-        if token == '"':
-            raise Refused("the body is not valid JSON")
+    """Refuse a body nested more than MAX_DEPTH deep, before it is parsed, so that the parser never recurses deeper
+    than MAX_DEPTH + 1. Brackets inside strings do not count. A string that never ends refuses the body at once: it
+    is not JSON. The scan is linear in the body and keeps nothing per character."""
+    depth, i, n = 0, 0, len(text)
+    while True:
+        m = _STRUCTURE.search(text, i)
+        if m is None:
+            return
+        at = m.start()
+        c = text[at]
+        if c == '"':
+            i = string_end(text, at, n)
+            if i < 0:
+                raise Refused("the body is not valid JSON")
+            continue
+        i = at + 1
         if c in "[{":
             depth += 1
             if depth > MAX_DEPTH:
                 raise Refused(f"the body is nested more than {MAX_DEPTH} levels deep")
-        elif c in "]}":
+        else:
             depth -= 1
 
 

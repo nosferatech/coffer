@@ -6,7 +6,7 @@ The checks run in the order of design.md §5, so an answer never tells a caller 
 3. the token (401), and whether this instance serves it (403 `admin_not_served`, §8);
 4. the scope, from the address (403 `forbidden`); for the token calls, `admin` or any `mint:` scope; for a backup,
    `read` on every path of its query (and `admin` for history); for a restore, `admin` or any `write:` scope;
-5. the limits (411, 413, 429, 507);
+5. the limits (411, 413; 503 `busy` for a bulk call past `max_bulk_requests`; 429, 507);
 6. the body's syntax and the conditional headers (400; 413 for a document whose numbers, written out in full, pass
    the limit);
 7. the scope from the body: for a mint, every scope asked for; for a restore, `write` on every document of the file
@@ -30,7 +30,7 @@ import psycopg_pool
 
 from . import backupfile, scopes, store, tokens, values
 from .errors import ApiError
-from .limits import RateLimiter, SizeGuard
+from .limits import BulkGuard, RateLimiter, SizeGuard
 from .settings import Settings
 
 log = logging.getLogger("coffer")
@@ -72,6 +72,7 @@ class Trace:
     token_id: Optional[str] = None
     label: Optional[str] = None
     refused: Optional[str] = None  # why a token or a write was refused
+    bulk: Optional[str] = None     # the token whose bulk call holds a place in BulkGuard until its answer is ready
 
 
 @dataclass(frozen=True)
@@ -87,6 +88,7 @@ class Route:
     repeated: Tuple[str, ...] = ()  # those it takes more than once (a backup's `path`), given as a list
     body: bool = False            # it reads a JSON body (and so needs Content-Length, §5)
     restore_file: bool = False    # its body is a restore file, capped at max_restore_bytes instead of a document's
+    bulk: bool = False            # a backup or a restore: bounded by max_bulk_requests (§5)
     adds_row: bool = False        # it adds a row: 507 when the database is too large (§5)
     counts: bool = False          # a write the rate limit counts (§5)
 
@@ -111,9 +113,9 @@ ROUTES: List[Route] = [
     Route("DELETE", "/v1/docs/{path}", "delete_document", scope=scopes.WRITE, document=True, adds_row=True,
           counts=True),
     Route("GET", "/v1/history/{path}", "history", scope=scopes.READ, document=True, query=("limit", "before")),
-    Route("GET", "/v1/backup", "backup", scope=BACKUP, query=("path", "history"), repeated=("path",)),
-    Route("POST", "/v1/restore", "restore", scope=WRITER, body=True, restore_file=True, adds_row=True, counts=True,
-          query=RESTORE_OPTIONS),
+    Route("GET", "/v1/backup", "backup", scope=BACKUP, query=("path", "history"), repeated=("path",), bulk=True),
+    Route("POST", "/v1/restore", "restore", scope=WRITER, body=True, restore_file=True, bulk=True, adds_row=True,
+          counts=True, query=RESTORE_OPTIONS),
     Route("GET", "/v1/collections", "list_collections", scope=ADMIN),
     Route("POST", "/v1/collections", "create_collection", scope=ADMIN, body=True, adds_row=True),
     Route("POST", "/v1/collections/{path}/undrop", "undrop_collection", scope=ADMIN),
@@ -221,6 +223,16 @@ class App:
         self.health_timeout = health_timeout
         self.limiter = RateLimiter(settings.writes_per_minute)
         self.size = SizeGuard(settings.max_database_bytes, self._database_size)
+        self.bulk = BulkGuard(settings.max_bulk_requests)
+
+    def release(self, trace: Trace) -> None:
+        """Give back the bulk call's place, if the request took one. `handle` calls it once the answer is ready,
+        whatever it is (a body that never arrived and the request deadline are answers too), so every way out of a
+        request releases it. Not after the answer is sent: a client that reads one answer and at once sends its next
+        bulk call with the same token could then arrive before the place is given back, and get 503."""
+        if trace.bulk is not None:
+            self.bulk.leave(trace.bulk)
+            trace.bulk = None
 
     def _database_size(self) -> int:
         with self.pool.connection() as conn:
@@ -229,6 +241,12 @@ class App:
     def handle(self, req: Request) -> Tuple[Response, Trace]:
         """The answer to `req`, and what its log line records. Never raises."""
         trace = Trace()
+        try:
+            return self._handle(req, trace)
+        finally:
+            self.release(trace)
+
+    def _handle(self, req: Request, trace: Trace) -> Tuple[Response, Trace]:
         try:
             route, path = self.route(req)                                          # 1
             trace.route = route.pattern
@@ -389,7 +407,9 @@ class App:
         """§5's limits, in their order: 411 for a body without Content-Length (or sent with Transfer-Encoding), 413
         for one larger than the document limit, or for a restore the restore file limit (judged from
         Content-Length, before anything is read), 429 for a token past its writes a minute, 507 when the database
-        is larger than its limit. A restore takes one slot here, a dry run included; the documents it would write
+        is larger than its limit. A backup or a restore (a dry run too) takes a place among the bulk calls in flight
+        after 411 and 413, or gets 503 `busy`; it is given back once the answer is ready (`release`). A
+        restore takes one slot here, a dry run included; the documents it would write
         take theirs once it knows them (`restore`). A dry run adds no row, so it is not refused with 507. Returns
         the body's length (0 for a route without a body)."""
         length = 0
@@ -406,6 +426,14 @@ class App:
                 raise ApiError(413, "too_large", f"a restore file is at most {self.settings.max_restore_bytes} bytes")
             if not route.restore_file and length > self.settings.max_document_bytes:
                 raise ApiError(413, "too_large", f"a document is at most {self.settings.max_document_bytes} bytes")
+        if route.bulk:
+            # Before the body is read, and before a write slot is taken (a refusal here takes none).
+            assert token is not None
+            if not self.bulk.enter(token.id):
+                trace.refused = "bulk calls in flight"
+                raise ApiError(503, "busy", "the instance is serving as many backups and restores as it may, or this "
+                               "token already has one in flight; try again", headers={"Retry-After": "1"})
+            trace.bulk = token.id
         if route.adds_row:
             assert token is not None
             dry_run = route.handler == "restore" and query.get("dry_run") == "1"
@@ -614,8 +642,8 @@ class App:
         history = call.query.get("history") == "1"
         cap = self.settings.max_restore_bytes
         most = self.settings.max_restore_documents
-        out = Capped(cap, f"the backup is larger than {cap} bytes or holds more than {most} documents, the most "
-                     "one restore takes: back up fewer paths at a time", most)
+        out = Capped(cap, f"the backup is larger than {cap} bytes or holds more than {most} collections and "
+                     "documents together, the most one restore takes: back up fewer paths at a time", most)
         with self.pool.connection() as conn:
             with conn.transaction():
                 made_at = store.begin_snapshot(conn)
@@ -623,6 +651,7 @@ class App:
                 out.add(store.dumps({"format": backupfile.FORMAT, "made_at": iso(made_at),
                                      "collections": []}).encode("utf-8")[:-2])                # without "]}"
                 for i, (path, dropped_at) in enumerate(chosen):
+                    out.document()                   # a collection entry counts as a restore counts it
                     head: Dict[str, Any] = {"path": path}
                     if dropped_at is not None:
                         head["dropped_at"] = iso(dropped_at)

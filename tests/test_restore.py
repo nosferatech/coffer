@@ -4,6 +4,7 @@ takes, the scopes, the order of checks and the limits.
 "Restore is all or nothing: one database transaction. It never deletes anything, and it leaves alone every document
 the file does not name." """
 import json
+import socket
 import unittest
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -12,7 +13,7 @@ import psycopg
 from harness import DocsTestCase, OWNER, SERVICE, TEMPLATE
 from test_limits import FakeClock
 from test_order import raw_answer, without_date
-from coffer_service import settings as settings_module, tokens
+from coffer_service import backupfile, settings as settings_module, tokens, values
 
 FORMAT = "coffer-backup/1"
 
@@ -163,6 +164,17 @@ class RestoreTableTest(RestoreTestCase):
         self.assertEqual(report["collections"]["created"], ["fresh"])
         self.assertEqual(self.state(), before)
         self.assertNotIn('"n": 9', json.dumps(answer))                       # no body is echoed
+
+    def test_an_etag_whose_number_is_past_the_columns_range_names_no_version(self):
+        # An etag is up to 10 digits; one past 2,147,483,647 (the version column's range) is well formed and names no
+        # version of this store: a conflict, not a 400 or a 500.
+        for etag in ("2147483648-0123abcd", "9999999999-0123abcd"):
+            with self.subTest(etag=etag):
+                status, answer = self.restore(file_of(coll("games", doc("games/a", {"n": 9}, etag=etag))))
+                self.assertEqual(status, 409, answer)
+                self.assertEqual([c["path"] for c in answer["report"]["documents"]["conflicts"]], ["games/a"])
+        status, answer = self.restore(file_of(coll("games", doc("games/a", {"n": 9}, etag="2147483647-0123abcd"))))
+        self.assertEqual((status, answer["report"]["documents"]["conflicts"][0]["path"]), (409, "games/a"))
 
     def test_an_etag_naming_a_tombstone_that_is_newest_is_a_conflict(self):
         tomb = self.delete("games/a", self.v2)[2]["etag"]
@@ -369,13 +381,55 @@ class RestoreFileTest(RestoreTestCase):
             "a deleted document": file_of(coll("games", {"path": "games/a", "deleted": True})),
             "a document marked deleted with a body": file_of(coll("games", doc("games/a", {}, deleted=True))),
             "an unterminated string": b'{"format": "coffer-backup/1", "collections": [{"path": "games", "documents": '
-                                      b'[{"path": "games/a", "body": {"x": "' + b'\\"' * 1000,
+                                      b'[{"path": "games/a", "body": {"x": "' + b'\\"' * 400,
             "the file ends in a body": b'{"format": "coffer-backup/1", "collections": [{"path": "games", "documents": '
                                        b'[{"path": "games/a", "body": {"x": [1',
         }
         for name, body in cases.items():
             with self.subTest(case=name):
                 self.assertEqual(self.refused(body)["error"], "bad_request")
+
+    def test_each_refusal_says_what_is_wrong(self):
+        start = '{"format": "coffer-backup/1", "collections": [{"path": "games", "documents": ['
+        over = '{"x": "' + "a" * 1100 + '"}'
+        cases = {
+            '{"format": "coffer-backup/1", "collections": {}}': "collections must be a list",
+            '{"format": "coffer-backup/1", "collections": [{"path": "games", "documents": null}]}':
+                "documents must be a list",
+            '{"format": "coffer-backup/1", "collections": [7]}': "each collection must be an object",
+            start + '"x"]}]}': "each document must be an object",
+            '[]': "a backup file must be an object",
+            start + '{"path": "games/a", "body": nope}]}]}': "a document's body is not a JSON value",
+            start + '{"path": "games/a", "writer": {"x": 1}, "body": {}}]}]}': "an object or array where a single",
+            start + '{"path": "games/a", "writer": "' + "w" * 5000 + '", "body": {}}]}]}': "longer than 4096 bytes",
+            start + '{"path": "games/a", "version": ' + "9" * 5000 + ', "body": {}}]}]}': "longer than 4096 bytes",
+            '{"format": "coffer-backup/1", "made_at": "' + "\\u00e9" * 1000 + '", "collections": []}':
+                "longer than 4096 bytes",
+            start + '{"path": "games/a", "body": {"x": [1': "ends inside a document's body",
+        }
+        for text, message in cases.items():
+            with self.subTest(message=message, text=text[:90]):
+                self.assertIn(message, self.refused(text)["message"])
+        # A body over the limit that comes before its path is placed by its position.
+        answer = self.refused(start + '{"path": "games/a", "body": {}}, {"body": %s, "path": "games/b"}]}]}' % over, 413)
+        self.assertEqual(answer["problems"], [{"at": "collections[0].documents[1]", "problem": "larger than 1024 bytes"}])
+        answer = self.refused(start + '{"path": "games/b", "body": %s}]}]}' % over, 413)
+        self.assertEqual(answer["problems"], [{"path": "games/b", "problem": "larger than 1024 bytes"}])
+
+    def test_bodies_of_every_kind_stop_at_the_document_limit(self):
+        # A string, a number, an array and an object, each one byte over 1 KiB, are too large without being parsed;
+        # at 1 KiB they are parsed (and the first three refused, not being objects).
+        start = '{"format": "coffer-backup/1", "collections": [{"path": "games", "documents": [{"path": "games/a", "body": '
+        for at, over in (('"' + "s" * 1022 + '"', '"' + "s" * 1023 + '"'), ("9" * 1024, "9" * 1025),
+                         ("[" + "0," * 510 + "10]", "[" + "0," * 511 + "10]")):
+            with self.subTest(kind=at[0]):
+                self.assertEqual(len(at), 1024)
+                answer = self.refused(start + over + "}]}]}", 413)
+                self.assertIn("larger than", answer["problems"][0]["problem"])
+                answer = self.refused(start + at + "}]}]}", 400)
+                self.assertIn("a JSON object", answer["problems"][0]["problem"])
+        body = '{"x": "' + "a" * (1024 - 9) + '"}'
+        self.assertEqual(self.restore(start + body + "}]}]}")[0], 200)
 
     def test_a_file_with_history_is_refused_and_says_why(self):
         self.created("games/a", {})
@@ -463,28 +517,40 @@ class RestoreFileTest(RestoreTestCase):
 
 
 class RestoreDocumentCountTest(RestoreTestCase):
-    """The ruling on §5 and §6: a restore file holds at most `max_restore_documents` documents (here 3), counted
-    while parsing, so the parse stops at the first one over it: 413 `too_large`."""
+    """The rulings on §5 and §6: a restore file holds at most `max_restore_documents` collection entries and
+    documents together (here 5), counted while parsing, so the parse stops at the first one over: 413 `too_large`."""
 
-    extra_settings = {"max_restore_documents": 3}
+    extra_settings = {"max_restore_documents": 5}
 
     def setUp(self):
         super().setUp()
         self.create("games")
         self.create("notes")
 
-    def test_at_the_limit_a_file_passes_and_one_more_document_is_413(self):
+    def test_at_the_limit_a_file_passes_and_one_more_entry_is_413(self):
+        # Two collection entries and three documents: five.
         status, answer = self.restore(file_of(coll("games", doc("games/a", {}), doc("games/b", {})),
                                               coll("notes", doc("notes/c", {}))))
         self.assertEqual((status, len(answer["documents"]["created"])), (200, 3))
         before = self.state()
-        # The fourth document's body breaks a rule of section 2: the parse stops before it, at the count.
-        status, answer = self.restore(file_of(coll("games", doc("games/a", {}), doc("games/b", {})),
-                                              coll("notes", doc("notes/c", {}), doc("notes/d", []))))
+        # A sixth: a document whose body breaks a rule of section 2 (the parse stops before it, at the count), or an
+        # empty collection entry, which counts as much as a document.
+        for extra in (coll("notes", doc("notes/c", {}), doc("notes/d", [])), coll("notes", doc("notes/c", {})),):
+            with self.subTest(extra=extra):
+                f = file_of(coll("games", doc("games/a", {}), doc("games/b", {})), extra)
+                if len(extra["documents"]) == 1:
+                    f["collections"].append(coll("empty"))
+                status, answer = self.restore(f)
+                self.assertEqual((status, answer["error"]), (413, "too_large"))
+                self.assertIn("at most 5 collections and documents together", answer["message"])
+                self.assertNotIn("problems", answer)
+                self.assertEqual(self.state(), before)
+        # Empty entries alone count too: five pass, six do not.
+        names = ["games", "notes", "x1", "x2", "x3"]
+        status, answer = self.restore(file_of(*[coll(n) for n in names]))
+        self.assertEqual((status, answer["collections"]["created"]), (200, ["x1", "x2", "x3"]))
+        status, answer = self.restore(file_of(*[coll(n) for n in names + ["x4"]]))
         self.assertEqual((status, answer["error"]), (413, "too_large"))
-        self.assertIn("at most 3 documents", answer["message"])
-        self.assertNotIn("problems", answer)
-        self.assertEqual(self.state(), before)
 
 
 class RestoreScanTimeTest(RestoreTestCase):
@@ -503,6 +569,67 @@ class RestoreScanTimeTest(RestoreTestCase):
                 status, answer = self.restore(text)
                 self.assertEqual((status, answer["error"]), (400, "bad_request"))
                 self.assertLess(time.monotonic() - started, 3)
+
+
+class ScanMemoryTest(unittest.TestCase):
+    """The ruling on the review: no scan of request bytes may cost memory or time out of proportion to the bytes
+    scanned. Peak memory (tracemalloc) of the parsers on the worst inputs found, at full size. A string pattern with
+    a repeated group kept about 80 bytes per escape in Python's engine: 16 MiB of escaped quotes peaked at 1.4 GiB,
+    a 16 MiB number at 205 MiB, a 256 KiB put body at 20 MiB. The bounds are far from both those and the fixed
+    costs (a few KiB for the restore file, twice its size for the put body)."""
+
+    M16 = 16 * 1024 * 1024
+
+    @staticmethod
+    def peak(fn, raw: bytes) -> int:
+        import tracemalloc
+        tracemalloc.start()
+        try:
+            fn(raw)
+        except Exception as e:                       # the refusals are what is expected; the cost is measured
+            if not isinstance(e, (backupfile.FileError, backupfile.Problems, backupfile.TooManyDocuments,
+                                  values.Refused, values.TooLarge)):
+                raise
+        finally:
+            peak = tracemalloc.get_traced_memory()[1]
+            tracemalloc.stop()
+        return peak
+
+    def test_the_restore_file_parser_on_hostile_files_of_16_mib(self):
+        m = self.M16
+        head = b'{"format":"coffer-backup/1","made_at":"'
+        env = b'{"format":"coffer-backup/1","collections":[{"path":"a/b","documents":[{"path":"a/b/c","body":'
+        tail = b"}]}]}"
+        cases = {
+            "an envelope string of escaped quotes": head + b'\\"' * ((m - 100) // 2) + b'","collections":[]}',
+            "an envelope string of non-ASCII": head + "\u00e9".encode() * ((m - 100) // 2) + b'","collections":[]}',
+            "a string body of escaped quotes": env + b'"' + b'\\"' * ((m - 200) // 2) + b'"' + tail,
+            "an object body of escaped quotes": env + b'{"x":"' + b'\\"' * ((m - 200) // 2) + b'"}' + tail,
+            "a string body of non-ASCII": env + b'"' + "\u00e9".encode() * ((m - 200) // 2) + b'"' + tail,
+            "a number body": env + b"9" * (m - 200) + tail,
+        }
+        for name, raw in cases.items():
+            with self.subTest(name):
+                self.assertGreater(len(raw), m - 300)
+                peak = self.peak(lambda r: backupfile.parse(r, 256 * 1024, 10000), raw)
+                self.assertLess(peak, m, name)                        # broken: 205 MiB to 1.4 GiB; fixed: KiB
+
+    def test_a_valid_16_mib_file_of_escape_heavy_bodies(self):
+        # 63 documents, each a 256 KiB body of escaped quotes: each is checked, one at a time.
+        body = b'{"x":"' + b'\\"' * ((256 * 1024 - 10) // 2) + b'"}'
+        docs = b",".join(b'{"path":"a/b/d%d","body":%s}' % (i, body) for i in range(63))
+        raw = b'{"format":"coffer-backup/1","collections":[{"path":"a/b","documents":[' + docs + b"]}]}"
+        self.assertGreater(len(raw), self.M16 - 256 * 1024)
+        peak = self.peak(lambda r: backupfile.parse(r, 256 * 1024, 10000), raw)
+        self.assertLess(peak, 8 * 1024 * 1024)                       # one body at a time: about 1 MiB
+
+    def test_a_put_body_of_256_kib(self):
+        # values.document, as a put calls it: escaped quotes, terminated and not; non-ASCII escapes.
+        for raw in (b'{"a": "' + b'\\"' * (128 * 1024 - 8) + b'"}', b'{"a": "' + b'\\"' * (128 * 1024 - 8),
+                    b'{"a": "' + "\u00e9".encode() * (256 * 1024 // 6 - 2) + b'"}'):
+            with self.subTest(start=raw[:12], end=raw[-4:]):
+                peak = self.peak(lambda r: values.document(r, 256 * 1024), raw)
+                self.assertLess(peak, 10 * len(raw))                 # broken: 80 times; fixed: about twice
 
 
 class RestoreScopeTest(RestoreTestCase):
@@ -704,6 +831,148 @@ class RestoreLimitTest(RestoreTestCase):
         # 507 takes no slot: the dry run above took one, so four more writes fit once there is room.
         self.server.app.size.limit = 2 ** 50
         self.assertEqual(self.restore(self.file(4), token=self.writer)[0], 200)
+
+
+class BulkCallsTest(RestoreTestCase):
+    """The rulings on §5: at most `max_bulk_requests` backups and restores (dry runs included) in flight in an
+    instance, and at most one per token, admin included; one more is answered 503 `busy` at once, at the limits step,
+    before any of its body is read. The place is given back on every way out."""
+
+    extra_settings = {"max_bulk_requests": 2, "writes_per_minute": 3}
+    max_connections = 16
+    pool_size = 4
+
+    def setUp(self):
+        super().setUp()
+        self.clock = FakeClock()
+        self.server.app.limiter.clock = self.clock
+        self.server.request_deadline = 600
+        self.create("games")
+        self.body = json.dumps(file_of(coll("games", doc("games/a", {"n": 1})))).encode()
+
+    def token(self) -> str:
+        return self.make_token(["write:games", "read:games"])[1]
+
+    def in_flight(self) -> int:
+        return len(self.server.app.bulk._in_flight)
+
+    def wait_in_flight(self, n: int) -> None:
+        import time
+        deadline = time.monotonic() + 30
+        while self.in_flight() != n:
+            self.assertLess(time.monotonic(), deadline, f"never {n} bulk calls in flight")
+            time.sleep(0.01)
+
+    def hold(self, token: str, query: str = "") -> "socket.socket":
+        """A restore whose body has not all arrived: it holds its place while the service waits for the rest."""
+        import socket
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=30)
+        s.sendall((f"POST /v1/restore{query} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {token}\r\n"
+                   f"Content-Length: {len(self.body)}\r\n\r\n").encode() + self.body[:10])
+        self.addCleanup(s.close)
+        return s
+
+    def finish(self, s: "socket.socket") -> bytes:
+        s.sendall(self.body[10:])
+        chunks = []
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+
+    def test_a_third_is_refused_at_once_while_two_are_held_and_document_calls_are_not(self):
+        a, b, c = self.token(), self.token(), self.token()
+        held_a, held_b = self.hold(a), self.hold(b)
+        self.wait_in_flight(2)
+        for method, target, body in (("POST", "/v1/restore", self.body), ("POST", "/v1/restore?dry_run=1", self.body),
+                                     ("GET", "/v1/backup?path=games", None)):
+            with self.subTest(target=target):
+                status, headers, answer = self.call(method, target, token=c, body=body)
+                self.assertEqual((status, answer["error"], headers["retry-after"]), (503, "busy", "1"))
+        # Before its body is read: a refused restore whose body never comes is answered at once.
+        answer = raw_answer(self.port, (f"POST /v1/restore HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {c}"
+                                        "\r\nContent-Length: 1000000\r\n\r\n").encode())
+        self.assertTrue(answer.startswith(b"HTTP/1.0 503 "), answer[:40])
+        # The 503 took no write slot: the token's three writes a minute are all there.
+        for name in ("p1", "p2", "p3"):
+            self.assertEqual(self.put("games/" + name, {}, token=c, create=True)[0], 201)
+        self.assertEqual(self.get("games/p1", token=c)[0], 200)
+        self.assertEqual(self.call("GET", "/v1/docs/games", token=c)[0], 200)
+        self.assertTrue(self.finish(held_a).startswith(b"HTTP/1.0 200 "))
+        self.assertEqual(self.call("GET", "/v1/backup?path=games", token=self.token())[0], 200)
+        held_b.close()
+        self.wait_in_flight(0)
+
+    def test_a_token_may_have_one_bulk_call_in_flight_admin_included(self):
+        a = self.token()
+        held = self.hold(a)
+        self.wait_in_flight(1)
+        for method, target, body in (("POST", "/v1/restore", self.body), ("GET", "/v1/backup?path=games", None)):
+            with self.subTest(target=target):
+                status, _, answer = self.call(method, target, token=a, body=body)
+                self.assertEqual((status, answer["error"]), (503, "busy"))
+        self.assertEqual(self.call("GET", "/v1/backup?path=games", token=self.token())[0], 200)  # the other place
+        self.assertTrue(self.finish(held).startswith(b"HTTP/1.0 200 "))
+        self.assertEqual(self.call("GET", "/v1/backup?path=games", token=a)[0], 200)
+        held = self.hold(self.admin)
+        self.wait_in_flight(1)
+        self.assertEqual(self.call("GET", "/v1/backup?path=games", token=self.admin)[0], 503)
+        self.assertTrue(self.finish(held).startswith(b"HTTP/1.0 200 "))
+
+    def test_the_place_is_given_back_on_every_way_out(self):
+        # With one place, any place not given back would refuse every bulk call after it.
+        self.server.app.bulk.limit = 1
+        writer = self.token()
+        self.created("games/edited", {"n": 1})
+        file = lambda *docs: json.dumps(file_of(coll("games", *docs)))
+        ways = {
+            "200": lambda t: self.restore(self.body, token=t),
+            "dry run": lambda t: self.restore(self.body, token=t, dry_run=1),
+            "409 stopped": lambda t: self.restore(file(doc("games/edited", {"n": 9})), token=t),
+            "400 file": lambda t: self.restore("not json", token=t),
+            "400 problems": lambda t: self.restore(file(doc("games/x", [])), token=t),
+            "403 step 7": lambda t: self.restore(json.dumps(file_of(coll("other", doc("other/x", {})))), token=t),
+            "backup 200": lambda t: self.call("GET", "/v1/backup?path=games", token=t)[::2],
+            "backup 404": lambda t: self.call("GET", "/v1/backup?path=games/never/x", token=t)[::2],
+        }
+        expected = {"200": 200, "dry run": 200, "409 stopped": 409, "400 file": 400, "400 problems": 400,
+                    "403 step 7": 403, "backup 200": 200, "backup 404": 404}
+        for name, way in ways.items():
+            with self.subTest(way=name):
+                self.clock.now += 60                 # the token's writes a minute stay out of the way
+                self.assertEqual(way(writer)[0], expected[name])
+                self.assertEqual(self.in_flight(), 0)
+        # 429 at step 5, after the place was taken; and 429 for the documents, once the report is known.
+        _, spent = self.make_token(["write:games"])
+        for name in ("q1", "q2", "q3"):
+            self.put("games/" + name, {}, token=spent, create=True)
+        self.assertEqual(self.restore(self.body, token=spent)[0], 429)
+        self.assertEqual(self.in_flight(), 0)
+        _, three = self.make_token(["write:games"])
+        status, answer = self.restore(file(*[doc(f"games/n{i}", {}) for i in range(4)]), token=three)
+        self.assertEqual((status, answer["error"]), (429, "too_many_writes"))
+        self.assertEqual(self.in_flight(), 0)
+        # 507.
+        self.clock.now += 60
+        self.server.app.size.limit, self.server.app.size.every = 1, 0
+        self.assertEqual(self.restore(self.body, token=writer)[0], 507)
+        self.assertEqual(self.in_flight(), 0)
+        self.server.app.size.limit = 2 ** 50
+        # A client that goes away before its body has all come.
+        held = self.hold(writer)
+        self.wait_in_flight(1)
+        held.close()
+        self.wait_in_flight(0)
+        # The request deadline.
+        self.server.request_deadline = 0.5
+        held = self.hold(writer)
+        answer = held.recv(65536)
+        self.assertTrue(answer.startswith(b"HTTP/1.0 408 "), answer[:40])
+        self.wait_in_flight(0)
+        self.server.request_deadline = 600
+        self.clock.now += 60
+        self.assertEqual(self.restore(self.body, token=writer)[0], 200)
 
 
 class PublicInstanceRestoreTest(RestoreTestCase):

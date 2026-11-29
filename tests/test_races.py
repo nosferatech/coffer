@@ -516,6 +516,8 @@ class RestoreRaceTest(RaceTestCase):
         super().setUp()
         self.create("games")
         self.etag = self.created("games/a", {"n": 1})
+        # A token has one bulk call in flight at a time (§5): two restores at once need two tokens.
+        _, self.admin2 = self.make_token(["admin"], "Second operator")
 
     def restore(self, body: dict, token: str = None) -> Tuple[int, Any, Any]:
         return self.call("POST", "/v1/restore", token=token or self.admin, body=body)
@@ -603,7 +605,7 @@ class RestoreRaceTest(RaceTestCase):
         one = self.in_thread(lambda: self.restore(restore_file(("games/a", {"w": 1}), ("games/b", {"w": 1}),
                                                                ("games/c", {"w": 1}), etags=etags)))
         two = self.in_thread(lambda: self.restore(restore_file(("games/c", {"w": 2}), ("games/b", {"w": 2}),
-                                                               ("games/a", {"w": 2}), etags=etags)))
+                                                               ("games/a", {"w": 2}), etags=etags), self.admin2))
         self.wait_for_waiters(2)
         gate.commit()
         answers = sorted([self.result(one), self.result(two)], key=lambda a: a[0])
@@ -673,7 +675,7 @@ class RestoreRaceTest(RaceTestCase):
             etag = self.get("games/a")[2]["etag"]
             f = restore_file(("games/a", {"r": r}), ("games/n%d" % r, {"r": r}), etags={"games/a": etag})
             q_restore = self.in_thread(lambda: self.restore(f))
-            q_restore2 = self.in_thread(lambda: self.restore(f))
+            q_restore2 = self.in_thread(lambda: self.restore(f, self.admin2))
             q_put = self.in_thread(lambda: self.put("games/a", {"put": r}, etag=etag))
             answers = [self.result(q) for q in (q_restore, q_restore2, q_put)]
             for status, _, body in answers[:2]:

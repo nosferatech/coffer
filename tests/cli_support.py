@@ -26,7 +26,13 @@ def load_tool() -> Any:
     loader = importlib.machinery.SourceFileLoader("coffer_cli", COFFER)
     spec = importlib.util.spec_from_loader("coffer_cli", loader)
     module = importlib.util.module_from_spec(spec)
-    loader.exec_module(module)
+    # No cached bytecode beside the script: it would be a stray file in bin/, and a cache is judged by size and
+    # whole-second time only, which two quick edits of the same size can fool.
+    keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = keep
     return module
 
 

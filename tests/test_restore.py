@@ -892,6 +892,7 @@ class BulkCallsTest(RestoreTestCase):
         """A row lock on games held open: a restore into it waits there, with its body read and its place taken."""
         conn = psycopg.connect(self.owner_dsn)
         self.addCleanup(conn.close)
+        conn.execute("set lock_timeout = '10s'")      # a gate a failed check left held fails the next, not hangs it
         conn.execute("select 1 from collections where path = 'games' for update")
         return conn
 
@@ -916,6 +917,7 @@ class BulkCallsTest(RestoreTestCase):
     def test_a_third_is_refused_at_once_while_two_are_held_and_document_calls_are_not(self):
         a, b, c = self.token(), self.token(), self.token()
         gate = self.gate()
+        self.addCleanup(gate.rollback)
         qa, qb = self.held_restore(a, "held-a"), self.held_restore(b, "held-b")
         self.wait_for(lambda: self.in_flight() == 2, "two restores never held their places")
         for method, target, body in (("POST", "/v1/restore", self.body), ("POST", "/v1/restore?dry_run=1", self.body),
@@ -943,14 +945,16 @@ class BulkCallsTest(RestoreTestCase):
             with self.subTest(who=who):
                 a = self.token() if who == "writer" else self.admin
                 gate = self.gate()
-                q = self.held_restore(a, "held-" + who)
-                self.wait_for(lambda: self.in_flight() == 1, "the restore never held its place")
-                for method, target, body in (("POST", "/v1/restore", self.body),
-                                             ("GET", "/v1/backup?path=games", None)):
-                    status, _, answer = self.call(method, target, token=a, body=body)
-                    self.assertEqual((status, answer["error"]), (503, "busy"))
-                self.assertEqual(self.call("GET", "/v1/backup?path=games", token=self.token())[0], 200)
-                gate.rollback()
+                try:
+                    q = self.held_restore(a, "held-" + who)
+                    self.wait_for(lambda: self.in_flight() == 1, "the restore never held its place")
+                    for method, target, body in (("POST", "/v1/restore", self.body),
+                                                 ("GET", "/v1/backup?path=games", None)):
+                        status, _, answer = self.call(method, target, token=a, body=body)
+                        self.assertEqual((status, answer["error"]), (503, "busy"))
+                    self.assertEqual(self.call("GET", "/v1/backup?path=games", token=self.token())[0], 200)
+                finally:
+                    gate.rollback()
                 self.assertIn(q.get(timeout=30)[0], (200,))
                 self.assertEqual(self.call("GET", "/v1/backup?path=games", token=a)[0], 200)
                 self.clock.now += 60

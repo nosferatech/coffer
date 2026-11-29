@@ -435,6 +435,24 @@ class ExpandCapTest(DocsTestCase):
         # The answer that was refused would have passed the cap; the one before it did not.
         self.assertGreater(size + 130, 1024)
 
+    def test_the_cap_counts_the_answer_to_the_byte(self):
+        # With a writer whose label is not ASCII (characters and bytes differ): the cap set to the answer's exact
+        # size passes it, one byte less refuses it.
+        import dataclasses
+        self.create("games/sheets")
+        _, writer = self.make_token(["write:games/sheets"], "Écrivain ünd Schreiber")
+        for name in ("a", "b", "c"):
+            self.put(f"games/sheets/{name}", {"é": name}, create=True, token=writer)
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        conn.request("GET", "/v1/docs/games/sheets?expand=1", headers={"Authorization": "Bearer " + self.admin})
+        size = len(conn.getresponse().read())
+        conn.close()
+        settings = self.server.app.settings
+        for cap, status in ((size, 200), (size - 1, 413)):
+            with self.subTest(cap=cap):
+                self.server.app.settings = dataclasses.replace(settings, max_restore_bytes=cap)
+                self.assertEqual(self.call("GET", "/v1/docs/games/sheets?expand=1", token=self.admin)[0], status)
+
 
 class HistoryTest(DocsTestCase):
     def setUp(self):

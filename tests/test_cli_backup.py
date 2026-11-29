@@ -14,7 +14,7 @@ import unittest
 import uuid
 
 from cli_support import COFFER, FakeServer, SilentServer, ToolRunner, clean_environ, fake_token, json_answer
-from harness import OWNER, SERVICE, TEMPLATE  # noqa: I100 (puts the repository on the path first)
+from harness import OWNER, SERVICE, TEMPLATE, free_port  # noqa: I100 (puts the repository on the path first)
 from test_cli import EXIT, CliTestCase
 
 import psycopg  # noqa: E402
@@ -990,9 +990,8 @@ class DroppedConnectionTest(CliTestCase):
         ran = self.coffer("restore", self.write_file("one.json", restore_file(1)), env=env, expect=EXIT["unreachable"])
         self.assertIn("the connection broke after the restore was sent, so it may have been applied; running it "
                       "again is safe", ran.err)
-        port = listener.getsockname()[1]
-        listener.close()
-        ran = self.coffer("restore", "one.json", env={"COFFER_URL": f"http://127.0.0.1:{port}",
+        # A port where nothing listens (closing the listener above would not wake its accept on every system).
+        ran = self.coffer("restore", "one.json", env={"COFFER_URL": f"http://127.0.0.1:{free_port()}",
                                                       "COFFER_TOKEN": self.admin}, expect=EXIT["unreachable"])
         self.assertNotIn("may have been applied", ran.err)          # refused before anything was sent
 
